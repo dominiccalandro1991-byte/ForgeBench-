@@ -1,0 +1,6 @@
+{
+  "name": "ForgeBench",
+  "description": "Open-weight AI Workbench for transparent context engineering, grounded research, app sandboxing, and agent sculpting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
