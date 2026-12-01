@@ -16,8 +16,22 @@ import {
   retrieveRelevantChunks,
   verifyGroundingConfidence,
 } from './rag';
-import { computeComplexityScore, routeModel } from './router';
+import {
+  buildCfAigMetadata,
+  computeComplexityScore,
+  estimateThinkingAndCost,
+  routeModel,
+} from './router';
 import { evaluateAgentResponse, validateAgentConfig, validateSandboxFiles } from './agent-schema';
+import { compileSandboxedSrcDoc } from './sandbox';
+import {
+  claimWebhookEventId,
+  createUser,
+  getTelemetrySummary,
+  reserveSpendAndQuotaAtomic,
+  saveSandboxPreview,
+  getSandboxPreview,
+} from './db';
 import { hashPassword, signSessionToken, verifyPassword, verifySessionToken } from './server-auth';
 import { POSTGRES_SCHEMA_SQL } from './db-schema';
 
@@ -177,6 +191,28 @@ test('validateSandboxFiles catches unbalanced JS braces and missing index.html',
   assert.equal(issues.length, 2);
 });
 
+test('compileSandboxedSrcDoc injects strict CSP and strips external scripts & nested iframes', () => {
+  const doc = compileSandboxedSrcDoc([
+    {
+      path: 'index.html',
+      language: 'html',
+      content:
+        '<html><head><link rel="stylesheet" href="styles.css" /></head><body>' +
+        '<script src="https://evil.example/steal.js"></script>' +
+        '<iframe src="https://evil.example"></iframe>' +
+        '<div id="app">Safe</div><script src="app.js"></script></body></html>',
+    },
+    { path: 'styles.css', language: 'css', content: 'body { color: white; }' },
+    { path: 'app.js', language: 'javascript', content: 'console.log("ok");' },
+  ]);
+
+  assert.ok(doc.includes('Content-Security-Policy'));
+  assert.ok(doc.includes("connect-src 'none'"));
+  assert.ok(!doc.includes('evil.example'));
+  assert.ok(!doc.includes('<iframe'));
+  assert.ok(doc.includes('console.log("ok")'));
+});
+
 test('scrypt password hashing and HMAC session tokens verify round-trip', () => {
   const hash = hashPassword('correct-horse-battery-staple');
   assert.equal(verifyPassword('correct-horse-battery-staple', hash), true);
@@ -190,6 +226,8 @@ test('scrypt password hashing and HMAC session tokens verify round-trip', () => 
     role: 'Builder',
     tokensUsedThisCycle: 0,
     monthlyTokenQuota: 100000,
+    spendUsedUsd: 0,
+    spendCapUsd: 45,
     subscriptionStatus: 'active',
     createdAt: '2026-11-21T00:00:00Z',
   });
@@ -230,7 +268,7 @@ test('sanitizeMarkdownUrl blocks javascript:, data:, and vbscript: schemes while
   assert.equal(sanitizeMarkdownUrl('#section-1'), '#section-1');
 });
 
-test('validateAgentConfig rejects NaN temperature and POSTGRES_SCHEMA_SQL has 7 tables, FKs, and composite indexes', () => {
+test('validateAgentConfig rejects NaN temperature and POSTGRES_SCHEMA_SQL includes core & Neon additive tables', () => {
   const nanRes = validateAgentConfig(
     JSON.stringify({
       name: 'Edge Agent',
@@ -258,6 +296,9 @@ test('validateAgentConfig rejects NaN temperature and POSTGRES_SCHEMA_SQL has 7 
     'CREATE TABLE IF NOT EXISTS knowledge_chunks',
     'CREATE TABLE IF NOT EXISTS custom_agents',
     'CREATE TABLE IF NOT EXISTS usage_ledger',
+    'CREATE TABLE IF NOT EXISTS webhook_events',
+    'CREATE TABLE IF NOT EXISTS sandbox_previews',
+    'CREATE TABLE IF NOT EXISTS telemetry_events',
   ];
   for (const tbl of expectedTables) {
     assert.ok(POSTGRES_SCHEMA_SQL.includes(tbl), `Missing ${tbl}`);
@@ -267,35 +308,130 @@ test('validateAgentConfig rejects NaN temperature and POSTGRES_SCHEMA_SQL has 7 
   assert.ok(POSTGRES_SCHEMA_SQL.includes('(user_id, workspace_id, created_at DESC)'));
 });
 
-test('routeModel scores C(x) in [0,1], cascades fast vs reasoning :free models, and handles 429 failover', () => {
-  const low = routeModel('Hi there, explain tokens briefly.', [], { freeTierOnly: true });
-  assert.ok(low.complexityScore >= 0 && low.complexityScore < 0.35);
-  assert.equal(low.escalated, false);
-  assert.equal(low.selectedModel.isFree, true);
-  assert.equal(low.selectedModel.routingTier, 'fast-open-weight');
+test('routeModel supports cost/balanced/quality modes, observeOnly, fallbackChain, and 429 failover', () => {
+  const costRoute = routeModel('Summarize token budgets briefly.', [], {
+    routingMode: 'cost',
+    observeOnly: true,
+    freeTierOnly: true,
+  });
+  assert.equal(costRoute.routingMode, 'cost');
+  assert.equal(costRoute.observeOnly, true);
+  assert.ok(costRoute.fallbackChain.length >= 2);
+  assert.equal(costRoute.selectedModel.isFree, true);
 
   const highPrompt =
     'async function deriveParetoUtility(matrix: number[][]) { /* prove complexity O(n log n) with SQL index schema and theorem */ return matrix.length; }';
-  const high = routeModel(highPrompt, [{ role: 'user', content: 'turn 1' }, { role: 'assistant', content: 'turn 2' }], {
-    deepResearch: true,
-    freeTierOnly: true,
-  });
-  assert.ok(high.complexityScore >= 0.35 && high.complexityScore <= 1);
-  assert.equal(high.escalated, true);
-  assert.equal(high.selectedModel.isFree, true);
-  assert.equal(high.selectedModel.routingTier, 'reasoning-open-weight');
+  const qualityRoute = routeModel(
+    highPrompt,
+    [
+      { role: 'user', content: 'turn 1' },
+      { role: 'assistant', content: 'turn 2' },
+    ],
+    {
+      routingMode: 'quality',
+      deepResearch: true,
+      freeTierOnly: true,
+    }
+  );
+  assert.equal(qualityRoute.routingMode, 'quality');
+  assert.ok(qualityRoute.complexityScore >= 0.35 && qualityRoute.complexityScore <= 1);
+  assert.equal(qualityRoute.escalated, true);
+  assert.equal(qualityRoute.selectedModel.isFree, true);
 
-  // HTTP 429 failover selects next highest U(m, x) model
   const failover = routeModel(highPrompt, [], {
+    routingMode: 'balanced',
     deepResearch: true,
     freeTierOnly: true,
-    excludeModelIds: [high.selectedModel.id],
+    excludeModelIds: [qualityRoute.selectedModel.id],
   });
-  assert.notEqual(failover.selectedModel.id, high.selectedModel.id);
-  assert.equal(failover.selectedModel.isFree, true);
+  assert.notEqual(failover.selectedModel.id, qualityRoute.selectedModel.id);
 
   const zero = computeComplexityScore('', [], {});
   assert.equal(zero.score, 0);
+});
+
+test('estimateThinkingAndCost & buildCfAigMetadata produce finite savings and <=10 keys under 12KB', () => {
+  const decision = routeModel('Design a distributed SQL cache with invariants.', [], {
+    routingMode: 'cost',
+    freeTierOnly: false,
+  });
+  const estimate = estimateThinkingAndCost({
+    model: decision.selectedModel,
+    prompt: 'Design a distributed SQL cache with invariants.',
+    routingMode: 'cost',
+    complexityScore: decision.complexityScore,
+    estimatedOutputTokens: 600,
+  });
+  assert.ok(Number.isFinite(estimate.costPer1kRunsUsd));
+  assert.ok(Number.isFinite(estimate.savingsPer1kRunsUsd));
+  assert.ok(estimate.frontierCostPer1kRunsUsd >= estimate.costPer1kRunsUsd);
+  assert.ok(estimate.thinkingTokens >= 0);
+
+  const { metadata, headerValue } = buildCfAigMetadata({
+    tenantId: 'tenant-1234',
+    userId: 'user-5678',
+    tier: 'Pro',
+    routingMode: 'balanced',
+    engine: 'gemini',
+    sessionId: 'sess-1',
+    projectId: 'proj-1',
+    requestSource: 'pro-chat',
+    costCapUsd: 12,
+  });
+  assert.equal(Object.keys(metadata).length, 10);
+  assert.ok(Buffer.byteLength(headerValue, 'utf8') <= 12 * 1024);
+});
+
+test('claimWebhookEventId deduplicates replays, reserveSpendAndQuotaAtomic blocks over-cap spend, and previews round-trip', async () => {
+  const firstClaim = await claimWebhookEventId({
+    eventId: 'evt_unit_test_1',
+    provider: 'stripe',
+    eventType: 'checkout.session.completed',
+    rawBody: '{"id":"evt_unit_test_1","targetTier":"Pro"}',
+  });
+  const replayClaim = await claimWebhookEventId({
+    eventId: 'evt_unit_test_1',
+    provider: 'stripe',
+    eventType: 'checkout.session.completed',
+    rawBody: '{"id":"evt_unit_test_1","targetTier":"Pro"}',
+  });
+  assert.equal(firstClaim, true);
+  assert.equal(replayClaim, false);
+
+  const user = await createUser({
+    email: `cap-test-${Date.now()}@forgebench.local`,
+    name: 'Cap Tester',
+    passwordHash: hashPassword('test-pass-123'),
+  });
+  const okReserve = await reserveSpendAndQuotaAtomic({
+    userId: user.id,
+    estimatedTokens: 1000,
+    estimatedCostUsd: 0.1,
+  });
+  assert.equal(okReserve.allowed, true);
+
+  const blockedReserve = await reserveSpendAndQuotaAtomic({
+    userId: user.id,
+    estimatedTokens: 100,
+    estimatedCostUsd: 5.0,
+  });
+  assert.equal(blockedReserve.allowed, false);
+  assert.equal(blockedReserve.reason, 'SPEND_CAP_EXCEEDED');
+
+  const preview = await saveSandboxPreview({
+    title: 'Test Preview',
+    files: [
+      { path: 'index.html', language: 'html', content: '<h1>Hello</h1>' },
+      { path: 'styles.css', language: 'css', content: 'body{}' },
+      { path: 'app.js', language: 'javascript', content: 'console.log(1);' },
+    ],
+  });
+  const fetched = await getSandboxPreview(preview.id);
+  assert.equal(fetched?.title, 'Test Preview');
+
+  const summary = await getTelemetrySummary();
+  assert.ok(summary.totalRequests > 0);
+  assert.ok(Number.isFinite(summary.totalSavedUsd));
 });
 
 test('verifyGroundingConfidence flags unsupported claims and scores supported RRF claims high', () => {
@@ -323,4 +459,3 @@ test('verifyGroundingConfidence flags unsupported claims and scores supported RR
   assert.ok(mixedGate.confidenceScore < 1);
   assert.ok(mixedGate.annotatedText.includes('[Unverified — not in attached sources]'));
 });
-

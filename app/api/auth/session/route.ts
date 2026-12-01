@@ -1,15 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getAuthenticatedUser, toPublicAccount } from '@/lib/server-auth';
+import { isNeonDatabaseConfigured } from '@/lib/db';
+import { getAuthenticatedUserFromRequest, toPublicAccount } from '@/lib/server-auth';
 
 export async function GET(req: NextRequest) {
-  const user = getAuthenticatedUser(req.headers.get('authorization'));
+  const user = await getAuthenticatedUserFromRequest(req);
   return NextResponse.json({
     authenticated: Boolean(user),
     user: user ? toPublicAccount(user) : null,
     capabilities: {
+      hasGeminiKey: Boolean(process.env.GEMINI_API_KEY?.trim()),
       hasServerOpenRouterKey: Boolean(process.env.OPENROUTER_API_KEY?.trim()),
       hasStripeConfigured: Boolean(process.env.STRIPE_SECRET_KEY?.trim()),
-      hasDatabaseConfigured: Boolean(process.env.DATABASE_URL?.trim()),
+      hasDatabaseConfigured: isNeonDatabaseConfigured(),
     },
   });
 }

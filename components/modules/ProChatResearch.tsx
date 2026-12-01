@@ -3,10 +3,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import {
+  Activity,
   AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Cpu,
+  Eye,
   GitBranch,
   Layers,
   Microscope,
@@ -23,14 +27,26 @@ import {
 } from '@/lib/rag';
 import { routeModel } from '@/lib/router';
 import { estimateTokens, sanitizeMarkdownUrl } from '@/lib/tokenizer';
-import { ChatBranch, ChatMessage, CitationSource, RouterDecision, Workspace } from '@/lib/types';
+import {
+  CfAigMetadata,
+  ChatBranch,
+  ChatMessage,
+  CitationSource,
+  RouterDecision,
+  RoutingMode,
+  UserAccount,
+  Workspace,
+} from '@/lib/types';
 
 interface ProChatResearchProps {
   workspace: Workspace;
+  currentUser: UserAccount | null;
   sessionToken: string | null;
   byokKey: string;
   onUpdateWorkspace: (updater: (ws: Workspace) => Workspace) => void;
   onUpdateWorkspaceById: (workspaceId: string, updater: (ws: Workspace) => Workspace) => void;
+  onRefreshSession?: () => void;
+  onNavigateToBilling?: () => void;
 }
 
 function CodeBlockWithCopy({ children }: { children: React.ReactNode }) {
@@ -61,27 +77,42 @@ function CodeBlockWithCopy({ children }: { children: React.ReactNode }) {
 
 export default function ProChatResearch({
   workspace,
+  currentUser,
   sessionToken,
   byokKey,
   onUpdateWorkspace,
   onUpdateWorkspaceById,
+  onRefreshSession,
+  onNavigateToBilling,
 }: ProChatResearchProps) {
   const [input, setInput] = useState('');
   const [deepResearch, setDeepResearch] = useState(false);
+  const [observeOnly, setObserveOnly] = useState(false);
+  const [showEstimator, setShowEstimator] = useState(true);
   const [showSystemEditor, setShowSystemEditor] = useState(false);
+  const [mobileControlsOpen, setMobileControlsOpen] = useState(false);
   const [simulate429, setSimulate429] = useState(false);
   const [isStreaming, setIsStreaming] = useState(false);
   const [researchSteps, setResearchSteps] = useState<string[]>([]);
+  const [observeReport, setObserveReport] = useState<{
+    model: string;
+    decision: RouterDecision;
+    cfMetadata?: CfAigMetadata;
+  } | null>(null);
   const [rateLimitBanner, setRateLimitBanner] = useState<{
     message: string;
     suggestedModelId: string;
     suggestedModelName: string;
     autoRecovered?: boolean;
   } | null>(null);
-  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [errorBanner, setErrorBanner] = useState<{ message: string; isSpendCap?: boolean } | null>(
+    null
+  );
+
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const branchSeqRef = useRef<number>(1);
+  const sessionIdRef = useRef<string>('sess-workbench');
   const isStreamingRef = useRef<boolean>(false);
   const abortControllerRef = useRef<AbortController | null>(null);
   const activeStreamIdRef = useRef<number>(0);
@@ -90,18 +121,22 @@ export default function ProChatResearch({
     workspace.branches.find((b) => b.id === workspace.activeBranchId) || workspace.branches[0];
 
   const autoCascade = workspace.autoCascadeRouting ?? true;
+  const routingMode: RoutingMode = workspace.routingMode || 'balanced';
+  const freeTierOnly = (currentUser?.role || 'Free') === 'Free';
 
-  // Live Pareto Cascade Router preview based on current draft or latest user message
+  // Live Cost-Aware Quality Router preview based on draft prompt
   const liveRouterPreview: RouterDecision = useMemo(() => {
     const fallbackPrompt =
       input.trim() ||
       [...activeBranch.messages].reverse().find((m) => m.role === 'user')?.content ||
       workspace.description;
     return routeModel(fallbackPrompt, activeBranch.messages, {
+      routingMode,
+      observeOnly,
       deepResearch,
-      freeTierOnly: true,
+      freeTierOnly,
     });
-  }, [input, activeBranch.messages, workspace.description, deepResearch]);
+  }, [input, activeBranch.messages, workspace.description, deepResearch, routingMode, observeOnly, freeTierOnly]);
 
   const effectiveModelId =
     workspace.customModelId.trim() ||
@@ -116,8 +151,10 @@ export default function ProChatResearch({
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [activeBranch.messages.length]);
 
-  // Cancel any in-flight stream cleanly on workspace change, branch switch, or tab unmount
   useEffect(() => {
+    if (sessionIdRef.current === 'sess-workbench') {
+      sessionIdRef.current = `sess-${Date.now().toString(36)}`;
+    }
     return () => {
       abortControllerRef.current?.abort();
       abortControllerRef.current = null;
@@ -158,10 +195,56 @@ export default function ProChatResearch({
     }));
   };
 
+  const handleObserveDryRun = async (promptOverride?: string) => {
+    const prompt = (promptOverride ?? input).trim() || liveRouterPreview.selectedModel.specialty;
+    setErrorBanner(null);
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`;
+
+    try {
+      const res = await fetch('/api/chat', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model: autoCascade ? 'auto' : effectiveModelId,
+          autoRoute: autoCascade,
+          routingMode,
+          observeOnly: true,
+          deepResearch,
+          workspaceId: workspace.id,
+          sessionId: sessionIdRef.current,
+          requestSource: 'pro-chat',
+          messages: [
+            ...activeBranch.messages.map((m) => ({ role: m.role, content: m.content })),
+            { role: 'user', content: prompt },
+          ],
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        setErrorBanner({ message: err.message || err.error || 'Observe check failed.' });
+        return;
+      }
+      const data = await res.json();
+      setObserveReport({
+        model: data.model,
+        decision: data.routerDecision,
+        cfMetadata: data.cfAigMetadata,
+      });
+    } catch (err) {
+      setErrorBanner({ message: err instanceof Error ? err.message : 'Observe request failed.' });
+    }
+  };
+
   const handleSend = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const prompt = input.trim();
     if (!prompt || isStreamingRef.current) return;
+
+    if (observeOnly) {
+      await handleObserveDryRun(prompt);
+      return;
+    }
 
     const targetWorkspaceId = workspace.id;
     const targetBranchId = activeBranch.id;
@@ -194,7 +277,6 @@ export default function ProChatResearch({
     setInput('');
     setIsStreaming(true);
 
-    // Gather Hybrid BM25 + Semantic RRF citations & optionally run 3-step Deep Research workflow
     let citations: CitationSource[] = [];
     let unverifiedGaps: string[] = [];
 
@@ -235,8 +317,9 @@ export default function ProChatResearch({
       .join('\n\n');
 
     let currentDecision = routeModel(prompt, updatedHistory, {
+      routingMode,
       deepResearch,
-      freeTierOnly: true,
+      freeTierOnly,
     });
     let chosenModelId = workspace.customModelId.trim()
       ? workspace.customModelId.trim()
@@ -251,7 +334,7 @@ export default function ProChatResearch({
 
       const excludedModels: string[] = [];
       let res: Response | null = null;
-      let maxAttempts = 3;
+      const maxAttempts = 3;
 
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         res = await fetch('/api/chat', {
@@ -261,11 +344,15 @@ export default function ProChatResearch({
           body: JSON.stringify({
             model: chosenModelId,
             autoRoute: false,
+            routingMode,
+            observeOnly: false,
             deepResearch,
             excludeModelIds: excludedModels,
             temperature: workspace.temperature,
             groundingMode: workspace.groundingMode,
             workspaceId: targetWorkspaceId,
+            sessionId: sessionIdRef.current,
+            requestSource: 'pro-chat',
             simulateRateLimit: attempt === 0 ? simulate429 : false,
             ragContextSummary: ragContextBlock,
             citations,
@@ -281,8 +368,9 @@ export default function ProChatResearch({
         if (res.status === 429) {
           excludedModels.push(chosenModelId);
           const failoverDecision = routeModel(prompt, updatedHistory, {
+            routingMode,
             deepResearch,
-            freeTierOnly: true,
+            freeTierOnly,
             excludeModelIds: excludedModels,
           });
           const prevModel = chosenModelId;
@@ -290,7 +378,7 @@ export default function ProChatResearch({
           chosenModelId = failoverDecision.selectedModel.id;
 
           setRateLimitBanner({
-            message: `HTTP 429 on ${prevModel} — automatically failed over to next highest Pareto-U model: ${failoverDecision.selectedModel.name} (U=${failoverDecision.utilityScore.toFixed(
+            message: `HTTP 429 on ${prevModel} — automatically failed over to ${failoverDecision.selectedModel.name} (${failoverDecision.selectedModel.engine}, U=${failoverDecision.utilityScore.toFixed(
               3
             )}).`,
             suggestedModelId: failoverDecision.selectedModel.id,
@@ -324,16 +412,26 @@ export default function ProChatResearch({
         return;
       }
 
+      if (res.status === 402) {
+        const errData = (await res.json().catch(() => ({}))) as { message?: string };
+        setErrorBanner({
+          message: errData.message || 'Spend cap or monthly token quota reached.',
+          isSpendCap: true,
+        });
+        return;
+      }
+
       if (!res.ok || !res.body) {
         const errData = (await res.json().catch(() => ({}))) as {
           message?: string;
           error?: string;
         };
-        setErrorBanner(
-          errData.message ||
+        setErrorBanner({
+          message:
+            errData.message ||
             errData.error ||
-            `Gateway returned HTTP ${res.status}. Switch models or retry in preview mode.`
-        );
+            `Gateway returned HTTP ${res.status}. Switch models or retry in preview mode.`,
+        });
         return;
       }
 
@@ -400,7 +498,7 @@ export default function ProChatResearch({
             applyAssistantText(assembled);
           }
         } catch {
-          // ignore malformed SSE chunk cleanly without locking UI
+          // ignore malformed SSE chunk
         }
       };
 
@@ -432,19 +530,22 @@ export default function ProChatResearch({
           assembled += `\n\n**Unverified Gaps**\n${unverifiedGaps.map((g) => `- ${g}`).join('\n')}`;
         }
 
-        // Run Grounding Confidence Gate in Strict Grounded or Deep Research mode
         if (workspace.groundingMode === 'strict-grounded' || deepResearch) {
           const gate = verifyGroundingConfidence(assembled, citations);
           applyAssistantText(gate.annotatedText || assembled, gate);
         } else {
           applyAssistantText(assembled);
         }
+
+        onRefreshSession?.();
       }
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') {
         return;
       }
-      setErrorBanner(err instanceof Error ? err.message : 'Streaming request failed.');
+      setErrorBanner({
+        message: err instanceof Error ? err.message : 'Streaming request failed.',
+      });
     } finally {
       if (activeStreamIdRef.current === streamId) {
         isStreamingRef.current = false;
@@ -456,13 +557,72 @@ export default function ProChatResearch({
     }
   };
 
+  const est = liveRouterPreview.costEstimate;
+
   return (
     <div className="h-full flex flex-col bg-slate-50 dark:bg-slate-950">
-      {/* Top Gateway & Branch Controls */}
-      <div className="border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 sm:px-4 py-3 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          {/* OpenRouter Model Selector + Pareto Cascade Toggle */}
+      {/* Top Gateway, Routing Mode & Branch Controls */}
+      <div className="border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 sm:px-4 py-2 sm:py-3 space-y-2.5">
+        {/* Compact Mobile Summary Bar (< sm) */}
+        <div className="flex sm:hidden items-center justify-between gap-2">
+          <div className="min-w-0 flex items-center gap-2 text-xs font-mono truncate">
+            <span className="rounded bg-indigo-600/15 text-indigo-600 dark:text-indigo-400 px-1.5 py-0.5 font-semibold uppercase text-[10px]">
+              {routingMode}
+            </span>
+            <span className="truncate font-semibold text-slate-800 dark:text-slate-200">
+              {autoCascade ? liveRouterPreview.selectedModel.name : effectiveModelId}
+            </span>
+            <span className="text-emerald-600 dark:text-emerald-400 shrink-0 tabular-nums">
+              {est.savingsPercent.toFixed(0)}% saved
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setMobileControlsOpen((v) => !v)}
+            aria-expanded={mobileControlsOpen}
+            className="min-h-[44px] inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 px-2.5 text-xs font-medium text-slate-700 dark:text-slate-200 shrink-0"
+          >
+            <span>{mobileControlsOpen ? 'Hide' : 'Router'}</span>
+            {mobileControlsOpen ? (
+              <ChevronUp className="w-3.5 h-3.5" />
+            ) : (
+              <ChevronDown className="w-3.5 h-3.5" />
+            )}
+          </button>
+        </div>
+
+        <div className={`${mobileControlsOpen ? 'block' : 'hidden sm:block'} space-y-2.5`}>
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+          {/* Routing Mode Segmented Control + Model Picker */}
           <div className="flex flex-wrap items-center gap-2 min-w-0 w-full sm:w-auto">
+            <div
+              role="group"
+              aria-label="Cost-Aware Routing Mode"
+              className="inline-flex items-center p-0.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-950"
+            >
+              {(['cost', 'balanced', 'quality'] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() =>
+                    onUpdateWorkspace((ws) => ({
+                      ...ws,
+                      routingMode: m,
+                      autoCascadeRouting: true,
+                    }))
+                  }
+                  aria-pressed={routingMode === m}
+                  className={`px-2.5 py-1.5 min-h-[36px] sm:min-h-0 text-xs font-medium rounded capitalize transition-colors whitespace-nowrap ${
+                    routingMode === m
+                      ? 'bg-indigo-600 text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  {m}
+                </button>
+              ))}
+            </div>
+
             <button
               type="button"
               onClick={() =>
@@ -479,12 +639,12 @@ export default function ProChatResearch({
               }`}
             >
               <Cpu className="w-3.5 h-3.5" />
-              <span>Pareto Auto-Route: {autoCascade ? 'ON' : 'OFF'}</span>
+              <span>Auto-Route: {autoCascade ? 'ON' : 'OFF'}</span>
             </button>
 
             <select
               id="openrouter-model-select"
-              aria-label="OpenRouter Gateway Model"
+              aria-label="Gateway Model"
               value={workspace.selectedModelId}
               onChange={(e) =>
                 onUpdateWorkspace((ws) => ({
@@ -497,8 +657,8 @@ export default function ProChatResearch({
               className="w-full sm:w-auto min-w-0 max-w-full rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs font-medium text-slate-900 dark:text-slate-100"
             >
               {OPENROUTER_MODELS.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.name} ({m.tierLabel})
+                <option key={m.id} value={m.id} disabled={freeTierOnly && !m.isFree}>
+                  {m.name} ({m.tierLabel}){freeTierOnly && !m.isFree ? ' — Pro+' : ''}
                 </option>
               ))}
             </select>
@@ -509,19 +669,51 @@ export default function ProChatResearch({
               onChange={(e) =>
                 onUpdateWorkspace((ws) => ({ ...ws, customModelId: e.target.value }))
               }
-              placeholder="Or custom OpenRouter model ID..."
+              placeholder="Or custom model ID..."
               aria-label="Custom OpenRouter model ID"
-              className="w-full sm:w-52 min-w-0 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs font-mono placeholder:text-slate-400"
+              className="w-full sm:w-44 min-w-0 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs font-mono placeholder:text-slate-400"
             />
           </div>
 
-          {/* Toggles: Deep Research, Pinned System Prompt, Rate-Limit Test */}
+          {/* Toggles: Observe Mode, Cost Estimator, Deep Research, Pinned System, 429 Test */}
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                const next = !observeOnly;
+                setObserveOnly(next);
+                if (next) handleObserveDryRun();
+              }}
+              aria-pressed={observeOnly}
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                observeOnly
+                  ? 'border-amber-500 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Eye className="w-3.5 h-3.5" />
+              <span>Observe Mode</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowEstimator((v) => !v)}
+              aria-pressed={showEstimator}
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                showEstimator
+                  ? 'border-emerald-500/60 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+              }`}
+            >
+              <Activity className="w-3.5 h-3.5" />
+              <span>Cost Estimator</span>
+            </button>
+
             <button
               type="button"
               onClick={() => setDeepResearch((v) => !v)}
               aria-pressed={deepResearch}
-              className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                 deepResearch
                   ? 'border-indigo-500 bg-indigo-600 text-white'
                   : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -534,7 +726,7 @@ export default function ProChatResearch({
             <button
               type="button"
               onClick={() => setShowSystemEditor((v) => !v)}
-              className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
             >
               <Layers className="w-3.5 h-3.5" />
               <span>Pinned System</span>
@@ -552,28 +744,97 @@ export default function ProChatResearch({
           </div>
         </div>
 
-        {/* Live Pareto Router Decision Strip */}
+        {/* Live Cost-Aware Quality Router + Thinking-Token Cost-per-1k-Runs Estimator */}
         <div
           data-testid="prochat-router-strip"
-          className="rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono"
+          className="rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-3 py-2 space-y-2 text-[11px] font-mono"
         >
-          <div className="flex flex-wrap items-center gap-2 min-w-0">
-            <span className="font-semibold text-indigo-600 dark:text-indigo-400">
-              Router: {autoCascade ? liveRouterPreview.selectedModel.name : effectiveModelId}
-            </span>
-            <span className="text-slate-500">·</span>
-            <span className="tabular-nums text-slate-700 dark:text-slate-300">
-              C(x)={liveRouterPreview.complexityScore.toFixed(2)}
-            </span>
-            <span className="text-slate-500">·</span>
-            <span className="tabular-nums text-emerald-600 dark:text-emerald-400">
-              U={liveRouterPreview.utilityScore.toFixed(3)}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <span className="font-semibold text-indigo-600 dark:text-indigo-400">
+                Router [{routingMode}]:{' '}
+                {autoCascade ? liveRouterPreview.selectedModel.name : effectiveModelId}
+              </span>
+              <span className="text-slate-500">·</span>
+              <span className="tabular-nums text-slate-700 dark:text-slate-300">
+                C(x)={liveRouterPreview.complexityScore.toFixed(2)}
+              </span>
+              <span className="text-slate-500">·</span>
+              <span className="tabular-nums text-emerald-600 dark:text-emerald-400">
+                U={liveRouterPreview.utilityScore.toFixed(3)}
+              </span>
+              <span className="text-slate-500">·</span>
+              <span className="text-slate-600 dark:text-slate-400">
+                Engine: {liveRouterPreview.selectedModel.engine}
+              </span>
+            </div>
+            <span className="text-slate-500 dark:text-slate-400 truncate max-w-full">
+              Fallback: {liveRouterPreview.fallbackChain.slice(0, 3).join(' → ')}
             </span>
           </div>
-          <span className="text-slate-500 dark:text-slate-400 truncate max-w-full">
-            {liveRouterPreview.escalated ? 'Escalated Reasoning (>=0.35)' : 'Fast Free Open-Weight (<0.35)'}
-          </span>
+
+          {showEstimator && (
+            <div
+              data-testid="thinking-cost-estimator"
+              className="pt-2 border-t border-slate-200 dark:border-slate-800 grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]"
+            >
+              <div className="min-w-0">
+                <span className="text-slate-500 block">Thinking + Out Tokens</span>
+                <span className="font-semibold tabular-nums text-slate-800 dark:text-slate-200">
+                  {est.thinkingTokens.toLocaleString()} think + {est.outputTokens.toLocaleString()} out
+                </span>
+              </div>
+              <div className="min-w-0">
+                <span className="text-slate-500 block">Routed / 1k Runs</span>
+                <span className="font-semibold tabular-nums text-slate-800 dark:text-slate-200">
+                  ${est.costPer1kRunsUsd.toFixed(2)}
+                </span>
+              </div>
+              <div className="min-w-0">
+                <span className="text-slate-500 block">Frontier / 1k Runs</span>
+                <span className="font-semibold tabular-nums text-slate-500 line-through">
+                  ${est.frontierCostPer1kRunsUsd.toFixed(2)}
+                </span>
+              </div>
+              <div className="min-w-0">
+                <span className="text-slate-500 block">Savings / 1k Runs</span>
+                <span className="font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                  ${est.savingsPer1kRunsUsd.toFixed(2)} ({est.savingsPercent.toFixed(1)}%)
+                </span>
+              </div>
+            </div>
+          )}
         </div>
+
+        {/* Observe Mode Dry-Run Inspection Panel */}
+        {observeOnly && (
+          <div
+            data-testid="observe-mode-panel"
+            className="rounded-md border border-amber-500/40 bg-amber-50/70 dark:bg-amber-950/30 p-3 text-xs space-y-2"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-semibold text-amber-800 dark:text-amber-300 flex items-center gap-1.5">
+                <Eye className="w-3.5 h-3.5" />
+                <span>Observe Mode Dry-Run (0 tokens spent · gh aw routing status style)</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleObserveDryRun()}
+                className="rounded bg-amber-600 hover:bg-amber-700 text-white px-2.5 py-1 text-[11px] font-medium"
+              >
+                Run Server Dry-Run Probe
+              </button>
+            </div>
+            <div className="font-mono text-[11px] text-slate-700 dark:text-slate-300 break-words">
+              {(observeReport?.decision || liveRouterPreview).reason}
+            </div>
+            {observeReport?.cfMetadata && (
+              <div className="font-mono text-[11px] text-slate-600 dark:text-slate-400 break-all">
+                cf-aig-metadata: {JSON.stringify(observeReport.cfMetadata)}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Pinned System Instruction Drawer */}
         {showSystemEditor && (
@@ -629,6 +890,7 @@ export default function ProChatResearch({
             <span>New Branch</span>
           </button>
         </div>
+        </div>
       </div>
 
       {/* Rate-Limit 429 Auto-Cascade Failover Banner */}
@@ -676,9 +938,18 @@ export default function ProChatResearch({
       {errorBanner && (
         <div
           role="alert"
-          className="mx-4 mt-4 rounded-md border border-rose-500/40 bg-rose-50 dark:bg-rose-950/40 p-3 text-xs text-rose-700 dark:text-rose-300"
+          className="mx-4 mt-4 rounded-md border border-rose-500/40 bg-rose-50 dark:bg-rose-950/40 p-3 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-700 dark:text-rose-300"
         >
-          {errorBanner}
+          <span>{errorBanner.message}</span>
+          {errorBanner.isSpendCap && onNavigateToBilling && (
+            <button
+              type="button"
+              onClick={onNavigateToBilling}
+              className="rounded bg-rose-600 hover:bg-rose-700 text-white px-3 py-1.5 font-medium whitespace-nowrap"
+            >
+              Upgrade Plan
+            </button>
+          )}
         </div>
       )}
 
@@ -700,26 +971,26 @@ export default function ProChatResearch({
       {/* Message Feed */}
       <div className="flex-1 overflow-y-auto p-4 lg:p-6 space-y-4">
         {activeBranch.messages.length === 0 ? (
-          <div className="max-w-xl mx-auto my-12 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 text-center space-y-3">
+          <div className="max-w-xl mx-auto my-10 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 text-center space-y-3">
             <h3 className="text-sm font-semibold" style={{ fontFamily: 'var(--font-display)' }}>
               Clean Workspace Thread ({workspace.name})
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              This workspace uses Pareto Cascade Routing, Hybrid BM25+Semantic RRF retrieval, and
-              the Grounding Confidence Gate to prevent context rot and unverified hallucinations.
+              Cost-Aware Routing ({routingMode}), Hybrid BM25+Semantic RRF retrieval, and the
+              Grounding Confidence Gate prevent context rot and unverified claims.
             </p>
             <div className="flex flex-wrap justify-center gap-2 pt-2">
               <button
                 type="button"
                 onClick={() => setInput('Summarize the attached workspace architecture and rate-limit policy.')}
-                className="rounded-md border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="rounded-md border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs hover:bg-slate-100 dark:hover:bg-slate-800"
               >
                 Query Workspace Docs
               </button>
               <button
                 type="button"
                 onClick={() => setInput('What is our internal codename for the 2029 lunar datacenter?')}
-                className="rounded-md border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="rounded-md border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs hover:bg-slate-100 dark:hover:bg-slate-800"
               >
                 Test Grounded Abstention
               </button>
@@ -752,7 +1023,7 @@ export default function ProChatResearch({
                     <>
                       <span aria-hidden="true">·</span>
                       <span className="text-indigo-600 dark:text-indigo-400">
-                        C(x)={msg.routerDecision.complexityScore.toFixed(2)}
+                        C(x)={msg.routerDecision.complexityScore.toFixed(2)} ({msg.routerDecision.routingMode})
                       </span>
                     </>
                   )}
@@ -855,7 +1126,7 @@ export default function ProChatResearch({
       {/* Composer */}
       <form
         onSubmit={handleSend}
-        className="border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 sm:p-4 pb-16 sm:pb-4"
+        className="border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 sm:p-4 pb-[calc(0.75rem+env(safe-area-inset-bottom))] sm:pb-4"
       >
         <div className="max-w-4xl mx-auto space-y-2 min-w-0">
           {activeRagPreview.length > 0 && (
@@ -878,17 +1149,21 @@ export default function ProChatResearch({
                   handleSend();
                 }
               }}
-              placeholder={`Message ${effectiveModelId} (Cmd/Ctrl + Enter to send)...`}
+              placeholder={
+                observeOnly
+                  ? `Dry-run Observe Mode (${routingMode}) — inspect route without spending tokens...`
+                  : `Message ${effectiveModelId} (Cmd/Ctrl + Enter to send)...`
+              }
               aria-label="Pro Chat message input"
               className="flex-1 min-w-0 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 resize-none"
             />
             <button
               type="submit"
               disabled={isStreaming || !input.trim()}
-              className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-3.5 sm:px-4 py-2.5 text-xs font-medium whitespace-nowrap shrink-0"
+              className="inline-flex items-center justify-center gap-1.5 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-4 min-h-[44px] text-xs font-medium whitespace-nowrap shrink-0"
             >
-              <Send className="w-3.5 h-3.5" />
-              <span>{isStreaming ? 'Streaming...' : 'Send'}</span>
+              {observeOnly ? <Eye className="w-3.5 h-3.5" /> : <Send className="w-3.5 h-3.5" />}
+              <span>{observeOnly ? 'Dry-Run' : isStreaming ? 'Streaming...' : 'Send'}</span>
             </button>
           </div>
         </div>

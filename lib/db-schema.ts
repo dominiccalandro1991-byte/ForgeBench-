@@ -1,15 +1,18 @@
-import { UserTier } from './types';
+import {
+  SandboxPreviewRecord,
+  TelemetryEventRecord,
+  UserTier,
+} from './types';
 
 /**
- * Production-ready PostgreSQL / Supabase SQL schema specification
- * for ForgeBench persistent storage, RBAC, RAG chunks, and usage metering.
+ * Production-ready Neon PostgreSQL (`DATABASE_URL`) schema specification
+ * for ForgeBench persistent storage, RBAC, spend caps, idempotent webhooks,
+ * shareable sandbox previews, and operational telemetry.
  */
-export const POSTGRES_SCHEMA_SQL = `-- ForgeBench PostgreSQL / Supabase Schema
--- Run via Supabase SQL editor or psql migration runner
+export const POSTGRES_SCHEMA_SQL = `-- ForgeBench Neon PostgreSQL Schema (DATABASE_URL)
+-- Idempotent additive migrations (safe to re-run without data loss)
 
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";
--- Optional for vector embeddings if upgrading beyond lexical RAG:
--- CREATE EXTENSION IF NOT EXISTS "vector";
 
 CREATE TABLE IF NOT EXISTS users (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -17,12 +20,19 @@ CREATE TABLE IF NOT EXISTS users (
   name TEXT NOT NULL,
   password_hash TEXT NOT NULL,
   role TEXT NOT NULL DEFAULT 'Free' CHECK (role IN ('Free', 'Pro', 'Builder')),
+  tokens_used_this_cycle INTEGER NOT NULL DEFAULT 0 CHECK (tokens_used_this_cycle >= 0),
   monthly_token_quota INTEGER NOT NULL DEFAULT 150000 CHECK (monthly_token_quota > 0),
+  spend_used_usd NUMERIC(10,6) NOT NULL DEFAULT 0.000000 CHECK (spend_used_usd >= 0),
+  spend_cap_usd NUMERIC(10,4) NOT NULL DEFAULT 0.2500 CHECK (spend_cap_usd >= 0),
   stripe_customer_id TEXT,
   subscription_status TEXT NOT NULL DEFAULT 'inactive' CHECK (subscription_status IN ('inactive', 'active', 'past_due')),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE users ADD COLUMN IF NOT EXISTS tokens_used_this_cycle INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS spend_used_usd NUMERIC(10,6) NOT NULL DEFAULT 0.000000;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS spend_cap_usd NUMERIC(10,4) NOT NULL DEFAULT 0.2500;
 
 CREATE TABLE IF NOT EXISTS workspaces (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -63,7 +73,6 @@ CREATE TABLE IF NOT EXISTS knowledge_chunks (
   source_name TEXT NOT NULL,
   content TEXT NOT NULL,
   tokens_estimated INTEGER NOT NULL DEFAULT 0 CHECK (tokens_estimated >= 0),
-  -- embedding vector(1536), -- Enable when pgvector is active
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -86,11 +95,53 @@ CREATE TABLE IF NOT EXISTS custom_agents (
 CREATE TABLE IF NOT EXISTS usage_ledger (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  workspace_id UUID REFERENCES workspaces(id) ON DELETE SET NULL,
+  workspace_id TEXT NOT NULL DEFAULT 'default',
   model_id TEXT NOT NULL,
+  routing_mode TEXT NOT NULL DEFAULT 'balanced',
   prompt_tokens INTEGER NOT NULL DEFAULT 0 CHECK (prompt_tokens >= 0),
   completion_tokens INTEGER NOT NULL DEFAULT 0 CHECK (completion_tokens >= 0),
+  thinking_tokens INTEGER NOT NULL DEFAULT 0 CHECK (thinking_tokens >= 0),
   estimated_cost_usd NUMERIC(10,6) NOT NULL DEFAULT 0.000000 CHECK (estimated_cost_usd >= 0),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE usage_ledger ADD COLUMN IF NOT EXISTS routing_mode TEXT NOT NULL DEFAULT 'balanced';
+ALTER TABLE usage_ledger ADD COLUMN IF NOT EXISTS thinking_tokens INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS webhook_events (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  provider TEXT NOT NULL,
+  event_id TEXT UNIQUE NOT NULL,
+  event_type TEXT NOT NULL,
+  payload_hash TEXT NOT NULL,
+  processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS sandbox_previews (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  files JSONB NOT NULL,
+  workspace_id TEXT,
+  created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS telemetry_events (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  workspace_id TEXT NOT NULL DEFAULT 'default',
+  model_id TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  routing_mode TEXT NOT NULL DEFAULT 'balanced',
+  latency_ms INTEGER NOT NULL DEFAULT 0 CHECK (latency_ms >= 0),
+  tokens_per_sec NUMERIC(10,2) NOT NULL DEFAULT 0,
+  prompt_tokens INTEGER NOT NULL DEFAULT 0 CHECK (prompt_tokens >= 0),
+  completion_tokens INTEGER NOT NULL DEFAULT 0 CHECK (completion_tokens >= 0),
+  thinking_tokens INTEGER NOT NULL DEFAULT 0 CHECK (thinking_tokens >= 0),
+  cost_usd NUMERIC(10,6) NOT NULL DEFAULT 0,
+  frontier_baseline_usd NUMERIC(10,6) NOT NULL DEFAULT 0,
+  saved_usd NUMERIC(10,6) NOT NULL DEFAULT 0,
+  status_code INTEGER NOT NULL DEFAULT 200,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -99,6 +150,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id
 CREATE INDEX IF NOT EXISTS idx_knowledge_workspace ON knowledge_chunks(workspace_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_custom_agents_user_workspace_created ON custom_agents(user_id, workspace_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_usage_user_workspace_created ON usage_ledger(user_id, workspace_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_telemetry_created ON telemetry_events(created_at DESC);
 `;
 
 export interface StoredUserRecord {
@@ -109,6 +161,9 @@ export interface StoredUserRecord {
   role: UserTier;
   tokensUsedThisCycle: number;
   monthlyTokenQuota: number;
+  spendUsedUsd: number;
+  spendCapUsd: number;
+  stripeCustomerId?: string | null;
   subscriptionStatus: 'inactive' | 'active' | 'past_due';
   createdAt: string;
 }
@@ -118,8 +173,11 @@ export interface UsageLedgerEntry {
   userId: string;
   workspaceId: string;
   modelId: string;
+  routingMode: string;
   promptTokens: number;
   completionTokens: number;
+  thinkingTokens: number;
+  estimatedCostUsd: number;
   createdAt: string;
 }
 
@@ -129,11 +187,25 @@ export const TIER_QUOTAS: Record<UserTier, number> = {
   Builder: 10_000_000,
 };
 
-// Server-side in-memory store (backed by globalThis so Next.js dev route reloads share state)
+export const TIER_SPEND_CAPS_USD: Record<UserTier, number> = {
+  Free: 0.25,
+  Pro: 12.0,
+  Builder: 45.0,
+};
+
+export const TIER_PRICE_CENTS: Record<Exclude<UserTier, 'Free'>, number> = {
+  Pro: 2400,
+  Builder: 7900,
+};
+
+// Server-side in-memory store (backed by globalThis so Next.js dev route reloads share state when DATABASE_URL is unset)
 interface ServerStoreState {
   usersByEmail: Map<string, StoredUserRecord>;
   usersById: Map<string, StoredUserRecord>;
   usageLedger: UsageLedgerEntry[];
+  processedWebhookEventIds: Set<string>;
+  telemetryEvents: TelemetryEventRecord[];
+  sandboxPreviews: Map<string, SandboxPreviewRecord>;
 }
 
 const globalForStore = globalThis as unknown as { __forgeBenchStore?: ServerStoreState };
@@ -143,6 +215,9 @@ if (!globalForStore.__forgeBenchStore) {
     usersByEmail: new Map(),
     usersById: new Map(),
     usageLedger: [],
+    processedWebhookEventIds: new Set(),
+    telemetryEvents: [],
+    sandboxPreviews: new Map(),
   };
 }
 

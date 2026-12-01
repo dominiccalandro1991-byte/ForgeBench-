@@ -1,11 +1,17 @@
-import { OPENROUTER_MODELS } from './models';
+import { FRONTIER_BASELINE_PRICING, OPENROUTER_MODELS } from './models';
+import { estimateTokens } from './tokenizer';
 import {
+  CfAigMetadata,
   ChatMessage,
+  CostEstimateBreakdown,
+  ModelProviderEngine,
   ModelUtilityCandidate,
   OpenRouterModel,
   RouterDecision,
+  RoutingMode,
   RoutingPolicy,
   RoutingTaskType,
+  UserTier,
 } from './types';
 
 export const COMPLEXITY_ESCALATION_THRESHOLD = 0.35;
@@ -128,49 +134,155 @@ export function computeParetoUtility(params: {
 }
 
 /**
- * Pareto-Optimal Cascade Router (RouteLLM-inspired).
- * - Scores complexity C(x) in [0, 1]
- * - C(x) < 0.35 -> routes to fast free open-weight models (beta boosted for low latency)
- * - C(x) >= 0.35 -> escalates to stronger reasoning/coding models
- * - Automatically fails over to the next highest-U(m, x) model when excludeModelIds is provided (e.g. on HTTP 429)
+ * Estimates thinkingTokens, outputTokens, single-run USD cost, and Cost-per-1k-Runs
+ * compared against the Frontier Baseline (Claude Sonnet / GPT-4o class).
+ */
+export function estimateThinkingAndCost(params: {
+  model: OpenRouterModel;
+  prompt: string;
+  history?: Array<Pick<ChatMessage, 'role' | 'content'>>;
+  complexityScore: number;
+  routingMode: RoutingMode;
+  estimatedOutputTokens?: number;
+}): CostEstimateBreakdown {
+  const historyTokens = (params.history || []).reduce(
+    (sum, m) => sum + estimateTokens(m.content || ''),
+    0
+  );
+  const promptTokens = estimateTokens(params.prompt || '');
+  const inputTokens = Math.max(120, promptTokens + historyTokens);
+
+  const safeComplexity = Number.isFinite(params.complexityScore)
+    ? Math.max(0, Math.min(1, params.complexityScore))
+    : 0.25;
+
+  const baseOutput =
+    typeof params.estimatedOutputTokens === 'number' &&
+    Number.isFinite(params.estimatedOutputTokens) &&
+    params.estimatedOutputTokens > 0
+      ? Math.round(params.estimatedOutputTokens)
+      : Math.round(280 + safeComplexity * 520);
+
+  const outputTokens = Math.max(64, Math.min(8192, baseOutput));
+
+  let thinkingTokens = 0;
+  if (params.model.supportsThinking) {
+    const modeMultiplier =
+      params.routingMode === 'cost' ? 0.35 : params.routingMode === 'quality' ? 1.45 : 0.85;
+    thinkingTokens = Math.round((160 + safeComplexity * 960) * modeMultiplier);
+  }
+
+  const thinkingRate = params.model.thinkingCostPer1MUsd ?? params.model.outputCostPer1MUsd;
+  const runCostUsd =
+    (inputTokens / 1_000_000) * params.model.inputCostPer1MUsd +
+    (outputTokens / 1_000_000) * params.model.outputCostPer1MUsd +
+    (thinkingTokens / 1_000_000) * thinkingRate;
+
+  // Frontier baseline assumes frontier thinking + output pricing
+  const frontierThinkingTokens = Math.max(thinkingTokens, Math.round(240 + safeComplexity * 900));
+  const frontierBaselineRunCostUsd =
+    (inputTokens / 1_000_000) * FRONTIER_BASELINE_PRICING.inputCostPer1MUsd +
+    (outputTokens / 1_000_000) * FRONTIER_BASELINE_PRICING.outputCostPer1MUsd +
+    (frontierThinkingTokens / 1_000_000) * FRONTIER_BASELINE_PRICING.thinkingCostPer1MUsd;
+
+  const safeRunCost = Number.isFinite(runCostUsd) ? Math.max(0, runCostUsd) : 0;
+  const safeFrontierCost =
+    Number.isFinite(frontierBaselineRunCostUsd) && frontierBaselineRunCostUsd > 0
+      ? frontierBaselineRunCostUsd
+      : 0.0001;
+
+  const costPer1kRunsUsd = Math.round(safeRunCost * 1000 * 100) / 100;
+  const frontierCostPer1kRunsUsd = Math.round(safeFrontierCost * 1000 * 100) / 100;
+  const savingsPer1kRunsUsd = Math.max(
+    0,
+    Math.round((frontierCostPer1kRunsUsd - costPer1kRunsUsd) * 100) / 100
+  );
+  const savingsPercent =
+    frontierCostPer1kRunsUsd > 0
+      ? Math.max(
+          0,
+          Math.min(
+            100,
+            Math.round(((frontierCostPer1kRunsUsd - costPer1kRunsUsd) / frontierCostPer1kRunsUsd) * 1000) / 10
+          )
+        )
+      : 0;
+
+  return {
+    inputTokens,
+    thinkingTokens,
+    outputTokens,
+    runCostUsd: Math.round(safeRunCost * 1_000_000) / 1_000_000,
+    frontierBaselineRunCostUsd: Math.round(safeFrontierCost * 1_000_000) / 1_000_000,
+    costPer1kRunsUsd,
+    frontierCostPer1kRunsUsd,
+    savingsPer1kRunsUsd,
+    savingsPercent,
+  };
+}
+
+/**
+ * Cost-Aware Quality Router (`cost` | `balanced` | `quality`) with Observe Mode dry-run
+ * and deterministic fallback chains across Gemini and OpenRouter models.
  */
 export function routeModel(
   prompt: string,
   history: Array<Pick<ChatMessage, 'role' | 'content'>> = [],
   policy: RoutingPolicy = {}
 ): RouterDecision {
+  const routingMode: RoutingMode =
+    policy.routingMode === 'cost' || policy.routingMode === 'quality'
+      ? policy.routingMode
+      : 'balanced';
+  const observeOnly = Boolean(policy.observeOnly);
   const freeTierOnly = policy.freeTierOnly ?? true;
   const excluded = new Set(policy.excludeModelIds || []);
   const taskType = inferTaskType(prompt, policy);
   const { score: complexityScore, breakdown } = computeComplexityScore(prompt, history, policy);
-  const escalated = complexityScore >= COMPLEXITY_ESCALATION_THRESHOLD;
+  const escalated =
+    routingMode === 'quality'
+      ? complexityScore >= 0.2
+      : routingMode === 'cost'
+      ? complexityScore >= 0.65
+      : complexityScore >= COMPLEXITY_ESCALATION_THRESHOLD;
 
-  // Dynamic trade-off weights:
-  // Low-complexity requests prioritize latency (higher beta), high-complexity requests prioritize quality (lower beta).
-  const baseLambda =
-    typeof policy.lambda === 'number' && Number.isFinite(policy.lambda)
-      ? Math.max(0, policy.lambda)
-      : 0.45;
-  const baseBeta =
-    typeof policy.beta === 'number' && Number.isFinite(policy.beta)
-      ? Math.max(0, policy.beta)
+  // Dynamic trade-off weights driven by routingMode
+  const defaultLambda =
+    routingMode === 'cost' ? 0.95 : routingMode === 'quality' ? 0.08 : 0.45;
+  const defaultBeta =
+    routingMode === 'cost'
+      ? 0.45
+      : routingMode === 'quality'
+      ? 0.1
       : escalated
       ? 0.14
       : 0.55;
 
+  const baseLambda =
+    typeof policy.lambda === 'number' && Number.isFinite(policy.lambda)
+      ? Math.max(0, policy.lambda)
+      : defaultLambda;
+  const baseBeta =
+    typeof policy.beta === 'number' && Number.isFinite(policy.beta)
+      ? Math.max(0, policy.beta)
+      : defaultBeta;
+
   // Filter candidate models by free-tier policy and HTTP 429 exclusion list
   let pool = OPENROUTER_MODELS.filter((m) => (freeTierOnly ? m.isFree : true) && !excluded.has(m.id));
   if (pool.length === 0) {
-    // Graceful recovery if all free models were exhausted in a single cascade chain
     pool = OPENROUTER_MODELS.filter((m) => (freeTierOnly ? m.isFree : true));
   }
 
-  // Cascade tier gating:
-  // When C(x) < 0.35, prefer fast-open-weight tier if available in pool.
-  // When C(x) >= 0.35, escalate to reasoning-open-weight (or paid-frontier if permitted).
-  const tierCandidates = pool.filter((m) =>
-    escalated ? m.routingTier !== 'fast-open-weight' : m.routingTier === 'fast-open-weight'
-  );
+  // Cascade tier gating
+  const tierCandidates = pool.filter((m) => {
+    if (routingMode === 'cost') {
+      return m.routingTier === 'fast-open-weight' || m.normalizedCost === 0;
+    }
+    if (routingMode === 'quality' && !freeTierOnly) {
+      return m.routingTier !== 'fast-open-weight';
+    }
+    return escalated ? m.routingTier !== 'fast-open-weight' : m.routingTier === 'fast-open-weight';
+  });
   const activePool = tierCandidates.length > 0 ? tierCandidates : pool;
 
   const scoreCandidate = (m: OpenRouterModel): ModelUtilityCandidate => {
@@ -184,6 +296,7 @@ export function routeModel(
     return {
       modelId: m.id,
       modelName: m.name,
+      engine: m.engine,
       isFree: m.isFree,
       tier: m.routingTier,
       qualityPrior,
@@ -193,7 +306,6 @@ export function routeModel(
     };
   };
 
-  // Rank all eligible pool models by U(m, x) while selecting the top candidate in the cascade tier
   const rankedTierCandidates = activePool.map(scoreCandidate).sort((a, b) => b.utilityScore - a.utilityScore);
   const allRanked = pool.map(scoreCandidate).sort((a, b) => b.utilityScore - a.utilityScore);
 
@@ -201,30 +313,82 @@ export function routeModel(
   const selectedModel =
     OPENROUTER_MODELS.find((m) => m.id === winnerCandidate.modelId) || OPENROUTER_MODELS[0];
 
-  // Merge ranked candidates putting cascade tier candidates first in order, followed by remaining pool
   const seen = new Set(rankedTierCandidates.map((c) => c.modelId));
   const rankedCandidates = [
     ...rankedTierCandidates,
     ...allRanked.filter((c) => !seen.has(c.modelId)),
   ];
 
+  // Deterministic cross-provider fallback chain (Gemini <-> OpenRouter)
+  const fallbackChain = rankedCandidates.slice(0, 4).map((c) => c.modelId);
+
+  const costEstimate = estimateThinkingAndCost({
+    model: selectedModel,
+    prompt,
+    history,
+    complexityScore,
+    routingMode,
+    estimatedOutputTokens: policy.estimatedOutputTokens,
+  });
+
   const failoverNote =
     excluded.size > 0
       ? ` Failover avoided ${excluded.size} rate-limited model(s).`
       : '';
+  const observePrefix = observeOnly ? '[Observe Dry-Run] ' : '';
 
-  const reason = escalated
-    ? `Escalated (C(x)=${complexityScore.toFixed(2)} >= 0.35, task=${taskType}) to ${selectedModel.name} with max U=${winnerCandidate.utilityScore.toFixed(3)} (λ=${baseLambda.toFixed(2)}, β=${baseBeta.toFixed(2)}).${failoverNote}`
-    : `Fast path (C(x)=${complexityScore.toFixed(2)} < 0.35, task=${taskType}) routed to ${selectedModel.name} with max U=${winnerCandidate.utilityScore.toFixed(3)} (λ=${baseLambda.toFixed(2)}, β=${baseBeta.toFixed(2)}).${failoverNote}`;
+  const reason = `${observePrefix}Mode=${routingMode} · C(x)=${complexityScore.toFixed(2)} (${taskType}) -> ${selectedModel.name} [${selectedModel.engine}] (U=${winnerCandidate.utilityScore.toFixed(3)}, λ=${baseLambda.toFixed(2)}, β=${baseBeta.toFixed(2)}).${failoverNote}`;
 
   return {
     selectedModel,
+    routingMode,
+    observeOnly,
     complexityScore,
     escalated,
     taskType,
     utilityScore: winnerCandidate.utilityScore,
     reason,
+    fallbackChain,
+    costEstimate,
     complexityBreakdown: breakdown,
     rankedCandidates,
   };
+}
+
+/**
+ * Builds structured `cf-aig-metadata` header payload (strictly <= 10 keys and <= 12 KB).
+ */
+export function buildCfAigMetadata(params: {
+  tenantId: string;
+  userId: string;
+  tier: UserTier;
+  routingMode: RoutingMode;
+  engine: ModelProviderEngine | 'simulator';
+  sessionId: string;
+  projectId: string;
+  requestSource: 'pro-chat' | 'agent-studio' | 'learning-lab';
+  costCapUsd: number;
+  environment?: string;
+}): { metadata: CfAigMetadata; headerValue: string } {
+  const safeCap = Number.isFinite(params.costCapUsd) ? Math.max(0, params.costCapUsd) : 0.25;
+  const metadata: CfAigMetadata = {
+    tenantId: String(params.tenantId || 'public-sandbox').slice(0, 64),
+    userId: String(params.userId || 'anonymous').slice(0, 64),
+    tier: params.tier,
+    routingMode: params.routingMode,
+    engine: params.engine,
+    sessionId: String(params.sessionId || 'ephemeral').slice(0, 64),
+    projectId: String(params.projectId || 'default').slice(0, 64),
+    environment: String(
+      params.environment || process.env.NODE_ENV || 'development'
+    ).slice(0, 32),
+    requestSource: params.requestSource,
+    costCapUsd: safeCap.toFixed(4),
+  };
+
+  let headerValue = JSON.stringify(metadata);
+  if (Buffer.byteLength(headerValue, 'utf8') > 12 * 1024) {
+    headerValue = headerValue.slice(0, 12 * 1024);
+  }
+  return { metadata, headerValue };
 }

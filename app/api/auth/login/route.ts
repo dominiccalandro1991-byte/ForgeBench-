@@ -1,30 +1,49 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { serverStore } from '@/lib/db-schema';
-import { signSessionToken, toPublicAccount, verifyPassword } from '@/lib/server-auth';
+import { z } from 'zod';
+import { findUserByEmail } from '@/lib/db';
+import {
+  attachSessionCookie,
+  signSessionToken,
+  toPublicAccount,
+  verifyPassword,
+  verifySameOriginRequest,
+} from '@/lib/server-auth';
+
+const loginSchema = z.object({
+  email: z.string().trim().email('Valid email is required.'),
+  password: z.string().min(1, 'Password is required.').max(128),
+});
 
 export async function POST(req: NextRequest) {
-  let body: { email?: string; password?: string };
+  if (!verifySameOriginRequest(req)) {
+    return NextResponse.json({ error: 'Cross-origin request rejected.' }, { status: 403 });
+  }
+
+  let rawBody: unknown;
   try {
-    body = await req.json();
+    rawBody = await req.json();
   } catch {
     return NextResponse.json({ error: 'Invalid JSON body.' }, { status: 400 });
   }
 
-  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
-  const password = typeof body.password === 'string' ? body.password : '';
-
-  if (!email || !password) {
-    return NextResponse.json({ error: 'Email and password are required.' }, { status: 400 });
+  const parsed = loginSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return NextResponse.json(
+      { error: parsed.error.issues[0]?.message || 'Email and password are required.' },
+      { status: 400 }
+    );
   }
 
-  const record = serverStore.usersByEmail.get(email);
-  if (!record || !verifyPassword(password, record.passwordHash)) {
+  const record = await findUserByEmail(parsed.data.email.toLowerCase());
+  if (!record || !verifyPassword(parsed.data.password, record.passwordHash)) {
     return NextResponse.json({ error: 'Invalid email or password.' }, { status: 401 });
   }
 
   const token = signSessionToken(record);
-  return NextResponse.json({
+  const res = NextResponse.json({
     token,
     user: toPublicAccount(record),
   });
+  attachSessionCookie(res, req, token);
+  return res;
 }

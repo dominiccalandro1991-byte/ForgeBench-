@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Copy,
@@ -29,11 +29,14 @@ import {
 } from '@/lib/rag';
 import { INITIAL_EVAL_CASES } from '@/lib/seed-data';
 import { getSimulatedLLMReply } from '@/lib/tokenizer';
-import { AgentConfig, EvalCase, EvalRunResult, Workspace } from '@/lib/types';
+import { AgentConfig, EvalCase, EvalRunResult, UserAccount, Workspace } from '@/lib/types';
 
 interface AgentStudioProps {
   workspace: Workspace;
+  sessionToken?: string | null;
+  currentUser?: UserAccount | null;
   onUpdateWorkspace: (updater: (ws: Workspace) => Workspace) => void;
+  onRefreshSession?: () => void;
 }
 
 type StudioTab = 'schema' | 'rag' | 'evals' | 'lora';
@@ -44,7 +47,7 @@ const SAMPLE_EXTERNAL_AGENT_JSON = JSON.stringify(
     id: 'ext-compliance-auditor',
     name: 'Release Compliance Auditor',
     role: 'API Security & Grounding Gatekeeper',
-    model: 'qwen/qwen-2.5-72b-instruct:free',
+    model: 'gemini-4-hydrogen',
     systemPrompt:
       'Review every API handler for leaked credentials, unvalidated inputs, and missing citations. Refuse unverified claims.',
     temperature: 0.1,
@@ -56,7 +59,103 @@ const SAMPLE_EXTERNAL_AGENT_JSON = JSON.stringify(
   2
 );
 
-export default function AgentStudio({ workspace, onUpdateWorkspace }: AgentStudioProps) {
+async function callAgentGatewayEval(params: {
+  prompt: string;
+  systemPrompt: string;
+  model: string;
+  temperature: number;
+  groundingMode: 'strict-grounded' | 'creative';
+  workspaceId: string;
+  routingMode: 'cost' | 'balanced' | 'quality';
+  ragSnippet?: string;
+  sessionToken?: string | null;
+  signal: AbortSignal;
+}): Promise<{ text: string; latencyMs: number; error?: string }> {
+  const start = Date.now();
+  const res = await fetch('/api/chat', {
+    method: 'POST',
+    signal: params.signal,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(params.sessionToken ? { Authorization: `Bearer ${params.sessionToken}` } : {}),
+    },
+    body: JSON.stringify({
+      model: params.model,
+      autoRoute: false,
+      routingMode: params.routingMode,
+      agentMode: true,
+      workspaceId: params.workspaceId,
+      sessionId: `eval-${params.workspaceId}`,
+      requestSource: 'agent-studio',
+      temperature: params.temperature,
+      max_tokens: 450,
+      groundingMode: params.groundingMode,
+      ragContextSummary: params.ragSnippet,
+      messages: [
+        { role: 'system', content: params.systemPrompt },
+        { role: 'user', content: params.prompt },
+      ],
+    }),
+  });
+
+  if (!res.ok) {
+    const errPayload = await res.json().catch(() => ({}));
+    return {
+      text: '',
+      latencyMs: Date.now() - start,
+      error: errPayload.message || errPayload.error || `HTTP ${res.status}`,
+    };
+  }
+
+  if (!res.body) {
+    return {
+      text: '',
+      latencyMs: Date.now() - start,
+      error: 'Empty gateway stream.',
+    };
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let assembled = '';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() || '';
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line.startsWith('data:')) continue;
+      const dataStr = line.slice(5).trim();
+      if (!dataStr || dataStr === '[DONE]') continue;
+      try {
+        const parsed = JSON.parse(dataStr);
+        const delta = parsed?.choices?.[0]?.delta?.content;
+        if (typeof delta === 'string') {
+          assembled += delta;
+        }
+      } catch {
+        // ignore partial chunk
+      }
+    }
+  }
+
+  return {
+    text: assembled.trim() || 'Empty gateway reply.',
+    latencyMs: Date.now() - start,
+  };
+}
+
+export default function AgentStudio({
+  workspace,
+  sessionToken,
+  currentUser,
+  onUpdateWorkspace,
+  onRefreshSession,
+}: AgentStudioProps) {
   const [tab, setTab] = useState<StudioTab>('schema');
 
   // Agent Import/Export State
@@ -75,10 +174,16 @@ export default function AgentStudio({ workspace, onUpdateWorkspace }: AgentStudi
   // Eval Runner State
   const [evalCases] = useState<EvalCase[]>(INITIAL_EVAL_CASES);
   const [variantAModel, setVariantAModel] = useState<string>(OPENROUTER_MODELS[0].id);
-  const [variantBModel, setVariantBModel] = useState<string>(OPENROUTER_MODELS[1].id);
+  const [variantBModel, setVariantBModel] = useState<string>(
+    OPENROUTER_MODELS[2]?.id || OPENROUTER_MODELS[1].id
+  );
   const [variantATemp, setVariantATemp] = useState<number>(0.1);
   const [variantBTemp, setVariantBTemp] = useState<number>(0.85);
+  const [liveGatewayEvals, setLiveGatewayEvals] = useState<boolean>(true);
+  const [evalBusy, setEvalBusy] = useState<boolean>(false);
+  const [evalError, setEvalError] = useState<string | null>(null);
   const [evalResults, setEvalResults] = useState<EvalRunResult[]>([]);
+  const evalAbortRef = useRef<AbortController | null>(null);
 
   // LoRA Export State
   const [goldenUser, setGoldenUser] = useState<string>('');
@@ -91,6 +196,12 @@ export default function AgentStudio({ workspace, onUpdateWorkspace }: AgentStudi
     },
   ]);
   const [copiedJsonl, setCopiedJsonl] = useState<boolean>(false);
+
+  useEffect(() => {
+    return () => {
+      evalAbortRef.current?.abort();
+    };
+  }, []);
 
   const activeBranch =
     workspace.branches.find((b) => b.id === workspace.activeBranchId) || workspace.branches[0];
@@ -169,46 +280,136 @@ export default function AgentStudio({ workspace, onUpdateWorkspace }: AgentStudi
     return retrieveRelevantChunks(ragSearchQuery, workspace.knowledgeChunks, 4);
   }, [ragSearchQuery, workspace.knowledgeChunks]);
 
-  const handleRunEvals = () => {
-    const results: EvalRunResult[] = evalCases.map((evalCase, idx) => {
-      const hits = retrieveRelevantChunks(evalCase.prompt, workspace.knowledgeChunks, 2);
-      const rawStrictReply =
-        hits.length > 0
-          ? `Grounded (${variantAModel}) [Chunk #${hits[0].chunkId || 1}]: ${hits[0].snippet}`
-          : getSimulatedLLMReply({
-              userMessage: evalCase.prompt,
-              temperature: variantATemp,
-              groundingMode: 'strict-grounded',
-              contextCount: 2,
-            }).reply;
-      const gatedStrict = verifyGroundingConfidence(rawStrictReply, hits);
-      const strictReply = gatedStrict.annotatedText;
+  const handleRunEvals = async () => {
+    if (evalBusy) {
+      evalAbortRef.current?.abort();
+      setEvalBusy(false);
+      return;
+    }
 
-      const creativeReply = getSimulatedLLMReply({
-        userMessage: evalCase.prompt,
-        temperature: variantBTemp,
-        groundingMode: 'creative',
-        contextCount: 2,
-      }).reply;
+    setEvalError(null);
+    const routingMode = workspace.routingMode || 'balanced';
 
-      return {
-        caseId: evalCase.id,
-        prompt: evalCase.prompt,
-        variantA: evaluateAgentResponse({
-          evalCase,
-          label: `${variantAModel.split('/')[1] || variantAModel} (T=${variantATemp.toFixed(1)})`,
-          response: strictReply,
-          latencyMs: 185 + idx * 35,
-        }),
-        variantB: evaluateAgentResponse({
-          evalCase,
-          label: `${variantBModel.split('/')[1] || variantBModel} (T=${variantBTemp.toFixed(1)})`,
-          response: creativeReply,
-          latencyMs: 240 + idx * 45,
-        }),
-      };
-    });
-    setEvalResults(results);
+    if (!liveGatewayEvals) {
+      const results: EvalRunResult[] = evalCases.map((evalCase, idx) => {
+        const hits = retrieveRelevantChunks(evalCase.prompt, workspace.knowledgeChunks, 2);
+        const rawStrictReply =
+          hits.length > 0
+            ? `Grounded (${variantAModel}) [Chunk #${hits[0].chunkId || 1}]: ${hits[0].snippet}`
+            : getSimulatedLLMReply({
+                userMessage: evalCase.prompt,
+                temperature: variantATemp,
+                groundingMode: 'strict-grounded',
+                contextCount: 2,
+              }).reply;
+        const gatedStrict = verifyGroundingConfidence(rawStrictReply, hits);
+        const strictReply = gatedStrict.annotatedText;
+
+        const creativeReply = getSimulatedLLMReply({
+          userMessage: evalCase.prompt,
+          temperature: variantBTemp,
+          groundingMode: 'creative',
+          contextCount: 2,
+        }).reply;
+
+        return {
+          caseId: evalCase.id,
+          prompt: evalCase.prompt,
+          variantA: evaluateAgentResponse({
+            evalCase,
+            label: `${variantAModel.split('/').pop() || variantAModel} (T=${variantATemp.toFixed(1)})`,
+            response: strictReply,
+            latencyMs: 185 + idx * 35,
+          }),
+          variantB: evaluateAgentResponse({
+            evalCase,
+            label: `${variantBModel.split('/').pop() || variantBModel} (T=${variantBTemp.toFixed(1)})`,
+            response: creativeReply,
+            latencyMs: 240 + idx * 45,
+          }),
+        };
+      });
+      setEvalResults(results);
+      return;
+    }
+
+    evalAbortRef.current?.abort();
+    const controller = new AbortController();
+    evalAbortRef.current = controller;
+    setEvalBusy(true);
+
+    try {
+      const liveResults: EvalRunResult[] = [];
+      for (const evalCase of evalCases) {
+        if (controller.signal.aborted) break;
+        const hits = retrieveRelevantChunks(evalCase.prompt, workspace.knowledgeChunks, 2);
+        const ragSnippet = hits
+          .map((h) => `[Chunk #${h.chunkId || h.index}] ${h.snippet}`)
+          .join('\n');
+
+        const [resA, resB] = await Promise.all([
+          callAgentGatewayEval({
+            prompt: evalCase.prompt,
+            systemPrompt: workspace.pinnedSystemPrompt,
+            model: variantAModel,
+            temperature: variantATemp,
+            groundingMode: 'strict-grounded',
+            workspaceId: workspace.id,
+            routingMode,
+            ragSnippet: ragSnippet || undefined,
+            sessionToken,
+            signal: controller.signal,
+          }),
+          callAgentGatewayEval({
+            prompt: evalCase.prompt,
+            systemPrompt: workspace.pinnedSystemPrompt,
+            model: variantBModel,
+            temperature: variantBTemp,
+            groundingMode: 'creative',
+            workspaceId: workspace.id,
+            routingMode,
+            ragSnippet: ragSnippet || undefined,
+            sessionToken,
+            signal: controller.signal,
+          }),
+        ]);
+
+        if (resA.error || resB.error) {
+          setEvalError(resA.error || resB.error || 'Gateway evaluation halted.');
+          break;
+        }
+
+        const gatedA = verifyGroundingConfidence(resA.text, hits);
+
+        liveResults.push({
+          caseId: evalCase.id,
+          prompt: evalCase.prompt,
+          variantA: evaluateAgentResponse({
+            evalCase,
+            label: `${variantAModel.split('/').pop() || variantAModel} (T=${variantATemp.toFixed(1)})`,
+            response: gatedA.annotatedText,
+            latencyMs: resA.latencyMs,
+          }),
+          variantB: evaluateAgentResponse({
+            evalCase,
+            label: `${variantBModel.split('/').pop() || variantBModel} (T=${variantBTemp.toFixed(1)})`,
+            response: resB.text,
+            latencyMs: resB.latencyMs,
+          }),
+        });
+      }
+
+      if (liveResults.length > 0) {
+        setEvalResults(liveResults);
+      }
+      onRefreshSession?.();
+    } catch (err) {
+      if (!(err instanceof Error && err.name === 'AbortError')) {
+        setEvalError(err instanceof Error ? err.message : 'Batch evaluation error.');
+      }
+    } finally {
+      setEvalBusy(false);
+    }
   };
 
   const jsonlOutput = useMemo(
@@ -232,7 +433,7 @@ export default function AgentStudio({ workspace, onUpdateWorkspace }: AgentStudi
   };
 
   return (
-    <div className="h-full overflow-y-auto p-3 sm:p-4 lg:p-6 pb-16 sm:pb-6 space-y-6">
+    <div className="h-full overflow-y-auto p-3 sm:p-4 lg:p-6 pb-[calc(1rem+env(safe-area-inset-bottom))] sm:pb-6 space-y-6">
       {/* Studio Sub-Navigation */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-4">
         <div>
@@ -240,7 +441,8 @@ export default function AgentStudio({ workspace, onUpdateWorkspace }: AgentStudi
             Agent & Model Sculpting Studio
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Active Agent: {workspace.activeAgent.name} · {workspace.knowledgeChunks.length} RAG chunks
+            Active Agent: {workspace.activeAgent.name} · {workspace.knowledgeChunks.length} RAG chunks · Tier:{' '}
+            {currentUser?.role || 'Free'}
           </p>
         </div>
 
@@ -263,7 +465,7 @@ export default function AgentStudio({ workspace, onUpdateWorkspace }: AgentStudi
               role="tab"
               aria-selected={tab === item.id}
               onClick={() => setTab(item.id)}
-              className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+              className={`min-h-[44px] sm:min-h-[34px] px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
                 tab === item.id
                   ? 'bg-indigo-600 text-white'
                   : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -291,11 +493,11 @@ export default function AgentStudio({ workspace, onUpdateWorkspace }: AgentStudi
                 <button
                   type="button"
                   onClick={() => setAgentJsonInput(SAMPLE_EXTERNAL_AGENT_JSON)}
-                  className="rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs hover:bg-slate-100 dark:hover:bg-slate-800"
+                  className="min-h-[44px] sm:min-h-[32px] rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs hover:bg-slate-100 dark:hover:bg-slate-800"
                 >
                   Load External Sample
                 </button>
-                <label className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs cursor-pointer hover:bg-slate-100 dark:hover:bg-slate-800">
+                <label className="min-h-[44px] sm:min-h-[32px] inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs cursor-pointer hover:bg-slate-100 dark:hover:bg-slate-800">
                   <Upload className="w-3 h-3" />
                   <span>Upload .json</span>
                   <input
@@ -332,7 +534,7 @@ export default function AgentStudio({ workspace, onUpdateWorkspace }: AgentStudi
               <button
                 type="button"
                 onClick={handleImportAgent}
-                className="rounded-md bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 text-xs font-medium"
+                className="min-h-[44px] sm:min-h-[36px] rounded-md bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 text-xs font-medium"
               >
                 Validate & Instantiate Agent
               </button>
@@ -349,7 +551,7 @@ export default function AgentStudio({ workspace, onUpdateWorkspace }: AgentStudi
                   a.click();
                   URL.revokeObjectURL(url);
                 }}
-                className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 dark:border-slate-700 px-3.5 py-2 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="min-h-[44px] sm:min-h-[36px] inline-flex items-center gap-1.5 rounded-md border border-slate-200 dark:border-slate-700 px-3.5 py-2 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>Export Active Schema</span>
@@ -387,11 +589,11 @@ export default function AgentStudio({ workspace, onUpdateWorkspace }: AgentStudi
                 onChange={(e) => setSnapshotLabel(e.target.value)}
                 placeholder="Snapshot tag (e.g., v1.2 Strict Citations)"
                 aria-label="Prompt snapshot label"
-                className="flex-1 min-w-0 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs"
+                className="flex-1 min-w-0 min-h-[44px] sm:min-h-[36px] rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs"
               />
               <button
                 type="submit"
-                className="inline-flex items-center justify-center gap-1.5 rounded-md bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 px-3.5 py-1.5 text-xs font-medium whitespace-nowrap"
+                className="min-h-[44px] sm:min-h-[36px] inline-flex items-center justify-center gap-1.5 rounded-md bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 px-3.5 py-1.5 text-xs font-medium whitespace-nowrap"
               >
                 <History className="w-3.5 h-3.5" />
                 <span>Save Snapshot</span>
@@ -423,7 +625,7 @@ export default function AgentStudio({ workspace, onUpdateWorkspace }: AgentStudi
                           temperature: snap.temperature,
                         }))
                       }
-                      className="rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs hover:bg-slate-200 dark:hover:bg-slate-800 shrink-0"
+                      className="min-h-[44px] sm:min-h-[32px] rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs hover:bg-slate-200 dark:hover:bg-slate-800 shrink-0"
                     >
                       Restore
                     </button>
@@ -439,14 +641,14 @@ export default function AgentStudio({ workspace, onUpdateWorkspace }: AgentStudi
       {tab === 'rag' && (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
           <section className="xl:col-span-5 min-w-0 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <div>
                 <h3 className="text-sm font-semibold">Ingest Knowledge Document</h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
                   Chunks .txt, .md, or .json into overlapping snippets for {workspace.name}.
                 </p>
               </div>
-              <label className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs cursor-pointer hover:bg-slate-100 dark:hover:bg-slate-800">
+              <label className="min-h-[44px] sm:min-h-[32px] inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs cursor-pointer hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0">
                 <FileUp className="w-3.5 h-3.5" />
                 <span>Upload File</span>
                 <input
@@ -468,7 +670,7 @@ export default function AgentStudio({ workspace, onUpdateWorkspace }: AgentStudi
                   type="text"
                   value={ragDocName}
                   onChange={(e) => setRagDocName(e.target.value)}
-                  className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs"
+                  className="w-full min-h-[44px] sm:min-h-[36px] rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs"
                 />
               </div>
               <div>
@@ -487,7 +689,7 @@ export default function AgentStudio({ workspace, onUpdateWorkspace }: AgentStudi
               <button
                 type="submit"
                 disabled={!ragDocText.trim()}
-                className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-4 py-2 text-xs font-medium"
+                className="min-h-[44px] sm:min-h-[36px] inline-flex items-center gap-1.5 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-4 py-2 text-xs font-medium"
               >
                 <Database className="w-3.5 h-3.5" />
                 <span>Chunk & Index Document</span>
@@ -501,14 +703,14 @@ export default function AgentStudio({ workspace, onUpdateWorkspace }: AgentStudi
                 Indexed Chunks ({workspace.knowledgeChunks.length})
               </h3>
               <div className="relative w-full sm:w-64">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-3 sm:top-2.5" />
                 <input
                   type="text"
                   value={ragSearchQuery}
                   onChange={(e) => setRagSearchQuery(e.target.value)}
                   placeholder="Test retrieval query..."
                   aria-label="Test RAG retrieval query"
-                  className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pl-8 pr-3 py-1.5 text-xs"
+                  className="w-full min-h-[44px] sm:min-h-[36px] rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pl-8 pr-3 py-1.5 text-xs"
                 />
               </div>
             </div>
@@ -594,7 +796,7 @@ export default function AgentStudio({ workspace, onUpdateWorkspace }: AgentStudi
                         }))
                       }
                       aria-label={`Delete chunk ${chunk.sourceName}`}
-                      className="p-1.5 rounded text-slate-400 hover:text-rose-500 hover:bg-slate-200/60 dark:hover:bg-slate-800 shrink-0"
+                      className="min-w-[44px] min-h-[44px] sm:min-w-[32px] sm:min-h-[32px] inline-flex items-center justify-center p-1.5 rounded text-slate-400 hover:text-rose-500 hover:bg-slate-200/60 dark:hover:bg-slate-800 shrink-0"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
@@ -620,11 +822,11 @@ export default function AgentStudio({ workspace, onUpdateWorkspace }: AgentStudi
                     id="eval-model-a"
                     value={variantAModel}
                     onChange={(e) => setVariantAModel(e.target.value)}
-                    className="flex-1 min-w-0 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs"
+                    className="flex-1 min-w-0 min-h-[44px] sm:min-h-[36px] rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs"
                   >
                     {OPENROUTER_MODELS.map((m) => (
                       <option key={m.id} value={m.id}>
-                        {m.name}
+                        {m.name} ({m.engine})
                       </option>
                     ))}
                   </select>
@@ -639,7 +841,7 @@ export default function AgentStudio({ workspace, onUpdateWorkspace }: AgentStudi
                       setVariantATemp(Number.isFinite(val) ? Math.max(0, Math.min(1, val)) : 0.1);
                     }}
                     aria-label="Variant A temperature"
-                    className="w-16 shrink-0 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1.5 text-xs font-mono tabular-nums"
+                    className="w-16 shrink-0 min-h-[44px] sm:min-h-[36px] rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1.5 text-xs font-mono tabular-nums"
                   />
                 </div>
               </div>
@@ -653,11 +855,11 @@ export default function AgentStudio({ workspace, onUpdateWorkspace }: AgentStudi
                     id="eval-model-b"
                     value={variantBModel}
                     onChange={(e) => setVariantBModel(e.target.value)}
-                    className="flex-1 min-w-0 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs"
+                    className="flex-1 min-w-0 min-h-[44px] sm:min-h-[36px] rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs"
                   >
                     {OPENROUTER_MODELS.map((m) => (
                       <option key={m.id} value={m.id}>
-                        {m.name}
+                        {m.name} ({m.engine})
                       </option>
                     ))}
                   </select>
@@ -672,25 +874,54 @@ export default function AgentStudio({ workspace, onUpdateWorkspace }: AgentStudi
                       setVariantBTemp(Number.isFinite(val) ? Math.max(0, Math.min(1, val)) : 0.85);
                     }}
                     aria-label="Variant B temperature"
-                    className="w-16 shrink-0 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1.5 text-xs font-mono tabular-nums"
+                    className="w-16 shrink-0 min-h-[44px] sm:min-h-[36px] rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1.5 text-xs font-mono tabular-nums"
                   />
                 </div>
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={handleRunEvals}
-              className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 text-xs font-medium whitespace-nowrap"
-            >
-              <FlaskConical className="w-3.5 h-3.5" />
-              <span>Run Batch Evals ({evalCases.length})</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={liveGatewayEvals}
+                onClick={() => setLiveGatewayEvals((v) => !v)}
+                className={`min-h-[44px] sm:min-h-[36px] rounded-md border px-3 py-1.5 text-xs font-medium whitespace-nowrap ${
+                  liveGatewayEvals
+                    ? 'border-emerald-500/50 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                {liveGatewayEvals ? 'Live Gateway (/api/chat + cf-aig-metadata)' : 'Local Deterministic'}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleRunEvals}
+                className={`min-h-[44px] sm:min-h-[36px] inline-flex items-center gap-1.5 rounded-md text-white px-4 py-2 text-xs font-medium whitespace-nowrap ${
+                  evalBusy ? 'bg-rose-600 hover:bg-rose-700' : 'bg-indigo-600 hover:bg-indigo-700'
+                }`}
+              >
+                <FlaskConical className="w-3.5 h-3.5" />
+                <span>
+                  {evalBusy ? 'Stop Evals' : `Run Batch Evals (${evalCases.length})`}
+                </span>
+              </button>
+            </div>
           </div>
+
+          {evalError && (
+            <div
+              role="alert"
+              className="rounded border border-rose-500/40 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-700 dark:text-rose-200"
+            >
+              {evalError}
+            </div>
+          )}
 
           {evalResults.length === 0 ? (
             <p className="text-xs text-slate-500 dark:text-slate-400 py-8 text-center">
-              Click &ldquo;Run Batch Evals&rdquo; to benchmark Grounding, Keyword Accuracy, and Tone side by side.
+              Click &ldquo;Run Batch Evals&rdquo; to benchmark Grounding, Keyword Accuracy, and Tone side by side via `/api/chat` (`cf-aig-metadata` tagged &amp; spend-cap gated).
             </p>
           ) : (
             <div className="space-y-4">
@@ -712,7 +943,9 @@ export default function AgentStudio({ workspace, onUpdateWorkspace }: AgentStudi
                             Score: {variant.overallScore}/100
                           </span>
                         </div>
-                        <p className="text-slate-600 dark:text-slate-300">{variant.response}</p>
+                        <p className="text-slate-600 dark:text-slate-300 whitespace-pre-wrap">
+                          {variant.response}
+                        </p>
                         <div className="text-[11px] font-mono tabular-nums text-slate-500 flex flex-wrap gap-3 pt-1 border-t border-slate-100 dark:border-slate-800">
                           <span>Grounding: {variant.groundingScore}%</span>
                           <span>Accuracy: {variant.keywordScore}%</span>
@@ -776,7 +1009,7 @@ export default function AgentStudio({ workspace, onUpdateWorkspace }: AgentStudi
                   setGoldenUser('');
                   setGoldenAssistant('');
                 }}
-                className="inline-flex items-center gap-1.5 rounded bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-3.5 py-1.5 text-xs font-medium"
+                className="min-h-[44px] sm:min-h-[36px] inline-flex items-center gap-1.5 rounded bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-3.5 py-1.5 text-xs font-medium"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>Add Pair ({goldenPairs.length} curated)</span>
@@ -800,7 +1033,7 @@ export default function AgentStudio({ workspace, onUpdateWorkspace }: AgentStudi
                     setCopiedJsonl(true);
                     setTimeout(() => setCopiedJsonl(false), 1600);
                   }}
-                  className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium"
+                  className="min-h-[44px] sm:min-h-[36px] inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium"
                 >
                   {copiedJsonl ? (
                     <Check className="w-3.5 h-3.5 text-emerald-500" />
@@ -812,7 +1045,7 @@ export default function AgentStudio({ workspace, onUpdateWorkspace }: AgentStudi
                 <button
                   type="button"
                   onClick={handleDownloadJsonl}
-                  className="inline-flex items-center gap-1.5 rounded bg-indigo-600 hover:bg-indigo-700 text-white px-3.5 py-1.5 text-xs font-medium"
+                  className="min-h-[44px] sm:min-h-[36px] inline-flex items-center gap-1.5 rounded bg-indigo-600 hover:bg-indigo-700 text-white px-3.5 py-1.5 text-xs font-medium"
                 >
                   <Download className="w-3.5 h-3.5" />
                   <span>Download .jsonl</span>

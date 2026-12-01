@@ -1,54 +1,60 @@
-import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
-import { serverStore, StoredUserRecord, TIER_QUOTAS } from '@/lib/db-schema';
-import { hashPassword, signSessionToken, toPublicAccount } from '@/lib/server-auth';
+import { z } from 'zod';
+import { createUser, findUserByEmail } from '@/lib/db';
+import {
+  attachSessionCookie,
+  hashPassword,
+  signSessionToken,
+  toPublicAccount,
+  verifySameOriginRequest,
+} from '@/lib/server-auth';
+
+const registerSchema = z.object({
+  email: z.string().trim().email('Please provide a valid email address.'),
+  password: z.string().min(6, 'Password must be at least 6 characters long.').max(128),
+  name: z.string().trim().min(1).max(80).optional(),
+});
 
 export async function POST(req: NextRequest) {
-  let body: { email?: string; password?: string; name?: string };
+  if (!verifySameOriginRequest(req)) {
+    return NextResponse.json({ error: 'Cross-origin request rejected.' }, { status: 403 });
+  }
+
+  let rawBody: unknown;
   try {
-    body = await req.json();
+    rawBody = await req.json();
   } catch {
     return NextResponse.json({ error: 'Invalid JSON body.' }, { status: 400 });
   }
 
-  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
-  const password = typeof body.password === 'string' ? body.password : '';
-  const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : 'Builder User';
-
-  if (!email || !email.includes('@')) {
-    return NextResponse.json({ error: 'Please provide a valid email address.' }, { status: 400 });
-  }
-  if (password.length < 6) {
+  const parsed = registerSchema.safeParse(rawBody);
+  if (!parsed.success) {
     return NextResponse.json(
-      { error: 'Password must be at least 6 characters long.' },
+      { error: parsed.error.issues[0]?.message || 'Invalid registration payload.' },
       { status: 400 }
     );
   }
-  if (serverStore.usersByEmail.has(email)) {
+
+  const email = parsed.data.email.toLowerCase();
+  const existing = await findUserByEmail(email);
+  if (existing) {
     return NextResponse.json(
       { error: 'An account with this email already exists. Please log in.' },
       { status: 409 }
     );
   }
 
-  const record: StoredUserRecord = {
-    id: crypto.randomUUID(),
+  const record = await createUser({
     email,
-    name,
-    passwordHash: hashPassword(password),
-    role: 'Free',
-    tokensUsedThisCycle: 0,
-    monthlyTokenQuota: TIER_QUOTAS.Free,
-    subscriptionStatus: 'inactive',
-    createdAt: new Date().toISOString(),
-  };
-
-  serverStore.usersByEmail.set(email, record);
-  serverStore.usersById.set(record.id, record);
+    name: parsed.data.name || 'Builder User',
+    passwordHash: hashPassword(parsed.data.password),
+  });
 
   const token = signSessionToken(record);
-  return NextResponse.json({
+  const res = NextResponse.json({
     token,
     user: toPublicAccount(record),
   });
+  attachSessionCookie(res, req, token);
+  return res;
 }

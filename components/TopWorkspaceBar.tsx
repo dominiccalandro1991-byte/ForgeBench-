@@ -41,9 +41,9 @@ export default function TopWorkspaceBar({
           type="button"
           onClick={onOpenMobileMenu}
           aria-label="Open navigation menu"
-          className="md:hidden inline-flex items-center justify-center w-8 h-8 shrink-0 rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300"
+          className="md:hidden inline-flex items-center justify-center w-11 h-11 shrink-0 rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300"
         >
-          <Menu className="w-4 h-4" />
+          <Menu className="w-5 h-5" />
         </button>
 
         <div className="flex items-center gap-2 min-w-0 text-sm">
@@ -101,7 +101,7 @@ export default function TopWorkspaceBar({
           type="button"
           onClick={onOpenInspector}
           aria-label="Inspect live token budget and context window"
-          className={`inline-flex items-center gap-1.5 sm:gap-2 rounded-md border px-2 sm:px-3 py-1.5 text-[11px] sm:text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+          className={`inline-flex items-center gap-1.5 sm:gap-2 rounded-md border px-2.5 sm:px-3 min-h-[44px] sm:min-h-0 sm:py-1.5 text-[11px] sm:text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
             isHighBudget
               ? 'border-amber-500/50 bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300'
               : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-200 hover:border-indigo-500'
@@ -125,7 +125,7 @@ export default function TopWorkspaceBar({
           onClick={onResetWorkspace}
           aria-label="Reset context window"
           title="Wipe active conversation history so stale context cannot pollute new tasks"
-          className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 sm:px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+          className="inline-flex items-center justify-center gap-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 px-2 sm:px-3 sm:py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
         >
           <RotateCcw className="w-3.5 h-3.5" />
           <span className="hidden sm:inline">Reset Context</span>

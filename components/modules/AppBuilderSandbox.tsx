@@ -4,8 +4,12 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import JSZip from 'jszip';
 import {
   AlertTriangle,
+  Check,
+  Copy,
   Download,
+  ExternalLink,
   FileCode2,
+  Globe,
   History,
   Play,
   RotateCcw,
@@ -13,14 +17,28 @@ import {
   Wand2,
 } from 'lucide-react';
 import { validateSandboxFiles } from '@/lib/agent-schema';
+import { compileSandboxedSrcDoc } from '@/lib/sandbox';
 import { INITIAL_APP_VERSIONS, INITIAL_SANDBOX_FILES } from '@/lib/seed-data';
 import { AppFile, AppVersion } from '@/lib/types';
+
+interface AppBuilderSandboxProps {
+  workspaceId?: string;
+  sessionToken?: string | null;
+}
 
 interface ConsoleEntry {
   id: string;
   level: 'log' | 'warn' | 'error';
   message: string;
   time: string;
+}
+
+interface PublishedPreviewState {
+  id: string;
+  title: string;
+  path: string;
+  shareUrl: string;
+  createdAt: string;
 }
 
 function buildPresetFiles(prompt: string): AppFile[] {
@@ -114,12 +132,12 @@ button{background:#4f46e5;color:#fff;border:0;border-radius:6px;padding:8px 14px
 const bars = document.getElementById('bars');
 function sample(){
   const models = [
-    { name: 'Mistral Small 3.1 24B', ms: 210 + Math.round(Math.random()*90) },
-    { name: 'Llama 3.3 70B', ms: 340 + Math.round(Math.random()*120) },
-    { name: 'DeepSeek R1', ms: 620 + Math.round(Math.random()*180) }
+    { name: 'Gemini 4 Hydrogen', ms: 165 + Math.round(Math.random()*65) },
+    { name: 'Llama 3.3 70B', ms: 260 + Math.round(Math.random()*95) },
+    { name: 'DeepSeek R1', ms: 540 + Math.round(Math.random()*140) }
   ];
-  bars.innerHTML = models.map(m => \`<div class="item"><div>\${m.name}: \${m.ms} ms</div><div class="track"><div class="fill" style="width:\${Math.min(100, m.ms/10)}%"></div></div></div>\`).join('');
-  console.log('Probe completed for ' + models.length + ' open-weight routes');
+  bars.innerHTML = models.map(m => \`<div class="item"><div>\${m.name}: \${m.ms} ms</div><div class="track"><div class="fill" style="width:\${Math.min(100, m.ms/8)}%"></div></div></div>\`).join('');
+  console.log('Probe completed for ' + models.length + ' routed endpoints');
 }
 btn.addEventListener('click', sample);
 sample();`,
@@ -127,7 +145,6 @@ sample();`,
     ];
   }
 
-  // Iterative patch on current files or structured widget update
   return INITIAL_SANDBOX_FILES.map((file) => {
     if (file.path === 'index.html') {
       return {
@@ -142,7 +159,10 @@ sample();`,
   });
 }
 
-export default function AppBuilderSandbox() {
+export default function AppBuilderSandbox({
+  workspaceId,
+  sessionToken,
+}: AppBuilderSandboxProps) {
   const [versions, setVersions] = useState<AppVersion[]>(INITIAL_APP_VERSIONS);
   const [files, setFiles] = useState<AppFile[]>(INITIAL_SANDBOX_FILES);
   const [activeFilePath, setActiveFilePath] = useState<string>('index.html');
@@ -150,52 +170,20 @@ export default function AppBuilderSandbox() {
   const [consoleLogs, setConsoleLogs] = useState<ConsoleEntry[]>([]);
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [previewNonce, setPreviewNonce] = useState<number>(1);
+  const [isPublishing, setIsPublishing] = useState<boolean>(false);
+  const [publishError, setPublishError] = useState<string | null>(null);
+  const [publishedPreview, setPublishedPreview] = useState<PublishedPreviewState | null>(null);
+  const [copiedShareUrl, setCopiedShareUrl] = useState<boolean>(false);
   const iframeRef = useRef<HTMLIFrameElement>(null);
 
   const staticIssues = useMemo(() => validateSandboxFiles(files), [files]);
 
   const activeFile = files.find((f) => f.path === activeFilePath) || files[0];
 
-  const srcDoc = useMemo(() => {
-    const html = files.find((f) => f.path === 'index.html')?.content || '<p>Missing index.html</p>';
-    const rawCss = files.find((f) => f.path === 'styles.css')?.content || '';
-    const rawJs = files.find((f) => f.path === 'app.js')?.content || '';
-    const safeCss = rawCss.replace(/<\/style/gi, '<\\/style');
-    const safeJs = rawJs.replace(/<\/script/gi, '<\\/script');
-    const cspMeta =
-      '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data: https:;" />';
-
-    const bridgeScript = `<script>
-      (function(){
-        const send = (level, args) => {
-          try {
-            window.parent.postMessage({
-              __forgeSandbox: true,
-              level,
-              message: args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(' ')
-            }, '*');
-          } catch {}
-        };
-        const origLog = console.log;
-        const origWarn = console.warn;
-        const origErr = console.error;
-        console.log = (...a) => { send('log', a); origLog.apply(console, a); };
-        console.warn = (...a) => { send('warn', a); origWarn.apply(console, a); };
-        console.error = (...a) => { send('error', a); origErr.apply(console, a); };
-        window.onerror = (msg, _src, line) => {
-          send('error', ['Runtime error (line ' + line + '): ' + msg]);
-        };
-      })();
-    </script>`;
-
-    const withCsp = /<head>/i.test(html)
-      ? html.replace(/<head>/i, `<head>${cspMeta}`)
-      : `${cspMeta}${html}`;
-
-    return withCsp
-      .replace('<link rel="stylesheet" href="styles.css" />', `<style>${safeCss}</style>`)
-      .replace('<script src="app.js"></script>', `${bridgeScript}<script>${safeJs}</script>`);
-  }, [files]);
+  const srcDoc = useMemo(
+    () => compileSandboxedSrcDoc(files, { includeConsoleBridge: true }),
+    [files]
+  );
 
   useEffect(() => {
     const handler = (event: MessageEvent) => {
@@ -231,6 +219,7 @@ export default function AppBuilderSandbox() {
     setVersions((prev) => [nextVersion, ...prev]);
     setPreviewNonce((n) => n + 1);
     setPrompt('');
+    setPublishError(null);
     setIsGenerating(false);
   };
 
@@ -243,6 +232,49 @@ export default function AppBuilderSandbox() {
     setFiles((prev) =>
       prev.map((f) => (f.path === activeFile.path ? { ...f, content: newContent } : f))
     );
+  };
+
+  const handlePublishPreview = async () => {
+    if (isPublishing) return;
+    setIsPublishing(true);
+    setPublishError(null);
+    setCopiedShareUrl(false);
+
+    try {
+      const titleMatch = files
+        .find((f) => f.path === 'index.html')
+        ?.content.match(/<title>([^<]{1,80})<\/title>/i);
+      const title = titleMatch?.[1]?.trim() || versions[0]?.label || 'ForgeBench Sandbox Preview';
+
+      const res = await fetch('/api/previews', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
+        },
+        body: JSON.stringify({
+          title,
+          workspaceId,
+          files,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setPublishError(data.error || 'Failed to publish preview snapshot.');
+        return;
+      }
+      setPublishedPreview({
+        id: data.id,
+        title: data.title,
+        path: data.path,
+        shareUrl: data.shareUrl,
+        createdAt: data.createdAt,
+      });
+    } catch (err) {
+      setPublishError(err instanceof Error ? err.message : 'Network error publishing preview.');
+    } finally {
+      setIsPublishing(false);
+    }
   };
 
   const handleExportZip = async () => {
@@ -274,21 +306,21 @@ export default function AppBuilderSandbox() {
   const runtimeErrors = consoleLogs.filter((l) => l.level === 'error');
 
   return (
-    <div className="h-full overflow-y-auto lg:overflow-hidden flex flex-col bg-slate-50 dark:bg-slate-950 pb-16 lg:pb-0">
+    <div className="h-full overflow-y-auto lg:overflow-hidden flex flex-col bg-slate-50 dark:bg-slate-950 pb-[calc(1rem+env(safe-area-inset-bottom))] lg:pb-0">
       {/* Top Sandbox Guardrail & Export Bar */}
-      <div className="border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 sm:px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+      <div className="border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 sm:px-4 py-3 flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => handleGenerate('Build a live Markdown Scratchpad editor')}
-            className="rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs hover:bg-slate-100 dark:hover:bg-slate-800"
+            className="min-h-[44px] sm:min-h-[34px] rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs hover:bg-slate-100 dark:hover:bg-slate-800"
           >
             Template: Markdown Pad
           </button>
           <button
             type="button"
             onClick={() => handleGenerate('Build an Open-Weight Endpoint Latency Monitor')}
-            className="rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs hover:bg-slate-100 dark:hover:bg-slate-800"
+            className="min-h-[44px] sm:min-h-[34px] rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs hover:bg-slate-100 dark:hover:bg-slate-800"
           >
             Template: Latency Probe
           </button>
@@ -307,7 +339,7 @@ export default function AppBuilderSandbox() {
                 const found = versions.find((v) => v.id === e.target.value);
                 if (found) handleRollback(found);
               }}
-              className="rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs"
+              className="min-h-[44px] sm:min-h-[34px] rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs"
             >
               {versions.map((v) => (
                 <option key={v.id} value={v.id}>
@@ -320,7 +352,7 @@ export default function AppBuilderSandbox() {
           <button
             type="button"
             onClick={() => setPreviewNonce((n) => n + 1)}
-            className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+            className="min-h-[44px] sm:min-h-[34px] inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
           >
             <Play className="w-3.5 h-3.5 text-emerald-500" />
             <span>Re-run Preview</span>
@@ -328,8 +360,18 @@ export default function AppBuilderSandbox() {
 
           <button
             type="button"
+            onClick={handlePublishPreview}
+            disabled={isPublishing || staticIssues.length > 0}
+            className="min-h-[44px] sm:min-h-[34px] inline-flex items-center gap-1.5 rounded bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white px-3 py-1.5 text-xs font-medium whitespace-nowrap"
+          >
+            <Globe className="w-3.5 h-3.5" />
+            <span>{isPublishing ? 'Publishing...' : 'Publish Preview Link'}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={handleExportZip}
-            className="inline-flex items-center gap-1.5 rounded bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-1.5 text-xs font-medium whitespace-nowrap"
+            className="min-h-[44px] sm:min-h-[34px] inline-flex items-center gap-1.5 rounded bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-1.5 text-xs font-medium whitespace-nowrap"
           >
             <Download className="w-3.5 h-3.5" />
             <span>Export .zip</span>
@@ -338,18 +380,67 @@ export default function AppBuilderSandbox() {
           <button
             type="button"
             onClick={handleExportJson}
-            className="inline-flex items-center gap-1.5 rounded border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+            className="min-h-[44px] sm:min-h-[34px] inline-flex items-center gap-1.5 rounded border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
           >
             <span>Export JSON</span>
           </button>
         </div>
       </div>
 
+      {/* Shareable Preview Link Banner */}
+      {publishError && (
+        <div
+          role="alert"
+          className="mx-3 sm:mx-4 mt-3 rounded-md border border-rose-500/40 bg-rose-50 dark:bg-rose-950/40 px-4 py-2 text-xs text-rose-700 dark:text-rose-200"
+        >
+          {publishError}
+        </div>
+      )}
+
+      {publishedPreview && (
+        <div
+          data-testid="published-preview-banner"
+          className="mx-3 sm:mx-4 mt-3 rounded-md border border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/30 px-3 sm:px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+        >
+          <div className="min-w-0 flex-1">
+            <div className="font-semibold text-emerald-700 dark:text-emerald-300">
+              Isolated Preview Published ({publishedPreview.id})
+            </div>
+            <div className="font-mono text-[11px] text-slate-600 dark:text-slate-300 truncate">
+              {publishedPreview.shareUrl}
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                navigator.clipboard.writeText(publishedPreview.shareUrl);
+                setCopiedShareUrl(true);
+                setTimeout(() => setCopiedShareUrl(false), 1800);
+              }}
+              className="min-h-[44px] sm:min-h-[32px] inline-flex items-center gap-1.5 rounded border border-emerald-500/40 bg-white dark:bg-slate-900 px-3 py-1 text-xs font-medium text-emerald-700 dark:text-emerald-300"
+            >
+              {copiedShareUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+              <span>{copiedShareUrl ? 'Copied Link' : 'Copy Share URL'}</span>
+            </button>
+            <a
+              href={publishedPreview.path}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="min-h-[44px] sm:min-h-[32px] inline-flex items-center gap-1.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1 text-xs font-medium whitespace-nowrap"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span>Open Preview</span>
+            </a>
+          </div>
+        </div>
+      )}
+
       {/* Automatic Syntax / Runtime Guardrail Banner */}
       {(staticIssues.length > 0 || runtimeErrors.length > 0) && (
         <div
           role="alert"
-          className="mx-4 mt-3 rounded-md border border-rose-500/50 bg-rose-50 dark:bg-rose-950/40 px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-rose-800 dark:text-rose-200"
+          className="mx-3 sm:mx-4 mt-3 rounded-md border border-rose-500/50 bg-rose-50 dark:bg-rose-950/40 px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-rose-800 dark:text-rose-200"
         >
           <div className="flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 text-rose-500 shrink-0" />
@@ -362,7 +453,7 @@ export default function AppBuilderSandbox() {
             <button
               type="button"
               onClick={() => handleRollback(versions[1])}
-              className="inline-flex items-center gap-1 rounded bg-rose-600 text-white px-2.5 py-1 font-medium whitespace-nowrap"
+              className="min-h-[44px] sm:min-h-[32px] inline-flex items-center gap-1 rounded bg-rose-600 text-white px-2.5 py-1 font-medium whitespace-nowrap"
             >
               <RotateCcw className="w-3 h-3" />
               <span>Rollback</span>
@@ -388,12 +479,12 @@ export default function AppBuilderSandbox() {
               onChange={(e) => setPrompt(e.target.value)}
               placeholder="Describe an app update (e.g., Build a latency monitor)..."
               aria-label="App Builder generation prompt"
-              className="flex-1 min-w-0 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              className="flex-1 min-w-0 min-h-[44px] sm:min-h-[36px] rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
             />
             <button
               type="submit"
               disabled={!prompt.trim() || isGenerating}
-              className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-3.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0"
+              className="min-h-[44px] sm:min-h-[36px] inline-flex items-center gap-1.5 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-3.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0"
             >
               <Wand2 className="w-3.5 h-3.5" />
               <span>Generate</span>
@@ -408,7 +499,7 @@ export default function AppBuilderSandbox() {
                   key={f.path}
                   type="button"
                   onClick={() => setActiveFilePath(f.path)}
-                  className={`flex items-center gap-2 rounded px-2.5 py-1.5 text-xs font-mono text-left whitespace-nowrap ${
+                  className={`min-h-[44px] sm:min-h-[34px] flex items-center gap-2 rounded px-2.5 py-1.5 text-xs font-mono text-left whitespace-nowrap ${
                     f.path === activeFile.path
                       ? 'bg-indigo-600 text-white'
                       : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
@@ -458,7 +549,7 @@ export default function AppBuilderSandbox() {
               <button
                 type="button"
                 onClick={() => setConsoleLogs([])}
-                className="hover:text-white"
+                className="hover:text-white px-2 py-1"
               >
                 Clear
               </button>

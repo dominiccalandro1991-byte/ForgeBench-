@@ -17,10 +17,15 @@ export type RoutingTaskType = 'general' | 'coding' | 'reasoning' | 'research';
 
 export type RoutingTier = 'fast-open-weight' | 'reasoning-open-weight' | 'paid-frontier';
 
+export type RoutingMode = 'cost' | 'balanced' | 'quality';
+
+export type ModelProviderEngine = 'gemini' | 'openrouter';
+
 export interface OpenRouterModel {
   id: string;
   name: string;
   provider: string;
+  engine: ModelProviderEngine;
   contextWindow: number;
   isFree: boolean;
   tierLabel: string;
@@ -28,22 +33,30 @@ export interface OpenRouterModel {
   routingTier: RoutingTier;
   normalizedCost: number;
   latencyPenalty: number;
+  inputCostPer1MUsd: number;
+  outputCostPer1MUsd: number;
+  thinkingCostPer1MUsd?: number;
+  supportsThinking?: boolean;
   qualityPriors: Record<RoutingTaskType, number>;
 }
 
 export interface RoutingPolicy {
   lambda?: number;
   beta?: number;
+  routingMode?: RoutingMode;
+  observeOnly?: boolean;
   freeTierOnly?: boolean;
   deepResearch?: boolean;
   agentMode?: boolean;
   excludeModelIds?: string[];
   preferredModelId?: string;
+  estimatedOutputTokens?: number;
 }
 
 export interface ModelUtilityCandidate {
   modelId: string;
   modelName: string;
+  engine: ModelProviderEngine;
   isFree: boolean;
   tier: RoutingTier;
   qualityPrior: number;
@@ -52,13 +65,29 @@ export interface ModelUtilityCandidate {
   utilityScore: number;
 }
 
+export interface CostEstimateBreakdown {
+  inputTokens: number;
+  thinkingTokens: number;
+  outputTokens: number;
+  runCostUsd: number;
+  frontierBaselineRunCostUsd: number;
+  costPer1kRunsUsd: number;
+  frontierCostPer1kRunsUsd: number;
+  savingsPer1kRunsUsd: number;
+  savingsPercent: number;
+}
+
 export interface RouterDecision {
   selectedModel: OpenRouterModel;
+  routingMode: RoutingMode;
+  observeOnly: boolean;
   complexityScore: number;
   escalated: boolean;
   taskType: RoutingTaskType;
   utilityScore: number;
   reason: string;
+  fallbackChain: string[];
+  costEstimate: CostEstimateBreakdown;
   complexityBreakdown: {
     lengthScore: number;
     codeMathDensity: number;
@@ -66,6 +95,19 @@ export interface RouterDecision {
     modeBoost: number;
   };
   rankedCandidates: ModelUtilityCandidate[];
+}
+
+export interface CfAigMetadata {
+  tenantId: string;
+  userId: string;
+  tier: UserTier;
+  routingMode: RoutingMode;
+  engine: ModelProviderEngine | 'simulator';
+  sessionId: string;
+  projectId: string;
+  environment: string;
+  requestSource: 'pro-chat' | 'agent-studio' | 'learning-lab';
+  costCapUsd: string;
 }
 
 export interface CitationSource {
@@ -193,6 +235,7 @@ export interface Workspace {
   selectedModelId: string;
   customModelId: string;
   autoCascadeRouting?: boolean;
+  routingMode?: RoutingMode;
   maxTokenBudget: number;
   branches: ChatBranch[];
   activeBranchId: string;
@@ -226,5 +269,56 @@ export interface UserAccount {
   role: UserTier;
   tokensUsedThisCycle: number;
   monthlyTokenQuota: number;
+  spendUsedUsd: number;
+  spendCapUsd: number;
+  createdAt: string;
+}
+
+export interface TelemetryEventRecord {
+  id: string;
+  userId?: string;
+  workspaceId: string;
+  modelId: string;
+  provider: string;
+  routingMode: RoutingMode;
+  latencyMs: number;
+  tokensPerSec: number;
+  promptTokens: number;
+  completionTokens: number;
+  thinkingTokens: number;
+  costUsd: number;
+  frontierBaselineUsd: number;
+  savedUsd: number;
+  statusCode: number;
+  isSyntheticDemo?: boolean;
+  createdAt: string;
+}
+
+export interface TelemetrySummary {
+  totalRequests: number;
+  avgLatencyMs: number;
+  p95LatencyMs: number;
+  avgTokensPerSec: number;
+  errorRatePercent: number;
+  totalCostUsd: number;
+  totalFrontierBaselineUsd: number;
+  totalSavedUsd: number;
+  savingsPercent: number;
+  isSyntheticDemo: boolean;
+  modeBreakdown: Array<{
+    mode: RoutingMode;
+    requests: number;
+    avgLatencyMs: number;
+    savedUsd: number;
+  }>;
+  recentEvents: TelemetryEventRecord[];
+}
+
+export interface SandboxPreviewRecord {
+  id: string;
+  title: string;
+  files: AppFile[];
+  workspaceId?: string;
+  createdBy?: string | null;
   createdAt: string;
 }

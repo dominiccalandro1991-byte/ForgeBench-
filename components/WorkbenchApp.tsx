@@ -18,6 +18,7 @@ import LearningLab from './modules/LearningLab';
 import ProChatResearch from './modules/ProChatResearch';
 
 interface ServerCapabilities {
+  hasGeminiKey: boolean;
   hasServerOpenRouterKey: boolean;
   hasStripeConfigured: boolean;
   hasDatabaseConfigured: boolean;
@@ -35,12 +36,13 @@ export default function WorkbenchApp() {
   const [inspectorOpen, setInspectorOpen] = useState<boolean>(false);
   const [switcherOpen, setSwitcherOpen] = useState<boolean>(false);
 
-  // Auth & Security State (Bearer token + optional BYOK kept strictly in React memory)
+  // Auth & Security State (Cookie-backed + Bearer token held in React memory)
   const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
   const [sessionToken, setSessionToken] = useState<string | null>(null);
   const [proxyMode, setProxyMode] = useState<ProxyMode>('backend-proxy');
   const [byokKey, setByokKey] = useState<string>('');
   const [capabilities, setCapabilities] = useState<ServerCapabilities>({
+    hasGeminiKey: false,
     hasServerOpenRouterKey: false,
     hasStripeConfigured: false,
     hasDatabaseConfigured: false,
@@ -76,6 +78,8 @@ export default function WorkbenchApp() {
     return lastUser?.content || activeWorkspace.description;
   }, [activeBranch, activeWorkspace.description]);
 
+  const isFreeTierUser = (currentUser?.role || 'Free') === 'Free';
+
   const latestRouterDecision = useMemo(() => {
     const msgs = activeBranch?.messages || [];
     const lastAssistantWithDecision = [...msgs]
@@ -85,11 +89,19 @@ export default function WorkbenchApp() {
       return lastAssistantWithDecision.routerDecision;
     }
     return routeModel(latestUserPrompt, msgs, {
+      routingMode: activeWorkspace.routingMode || 'balanced',
       agentMode: activeModule === 'agent-studio',
       deepResearch: activeWorkspace.domain === 'Research',
-      freeTierOnly: true,
+      freeTierOnly: isFreeTierUser,
     });
-  }, [activeBranch, latestUserPrompt, activeModule, activeWorkspace.domain]);
+  }, [
+    activeBranch,
+    latestUserPrompt,
+    activeModule,
+    activeWorkspace.domain,
+    activeWorkspace.routingMode,
+    isFreeTierUser,
+  ]);
 
   const latestRrfHits = useMemo(() => {
     const msgs = activeBranch?.messages || [];
@@ -110,14 +122,40 @@ export default function WorkbenchApp() {
     }
   }, [theme]);
 
-  // Inspect server-side capabilities safely without exposing secrets
+  const refreshSession = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const res = await fetch('/api/auth/session', { signal });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data?.authenticated && data?.user) {
+        setCurrentUser(data.user);
+      }
+      if (data?.capabilities) {
+        setCapabilities({
+          hasGeminiKey: Boolean(data.capabilities.hasGeminiKey),
+          hasServerOpenRouterKey: Boolean(data.capabilities.hasServerOpenRouterKey),
+          hasStripeConfigured: Boolean(data.capabilities.hasStripeConfigured),
+          hasDatabaseConfigured: Boolean(data.capabilities.hasDatabaseConfigured),
+        });
+      }
+    } catch {
+      // ignore aborted probe
+    }
+  }, []);
+
+  // Restore HttpOnly cookie session & inspect server capabilities safely
   useEffect(() => {
     const controller = new AbortController();
     fetch('/api/auth/session', { signal: controller.signal })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
+        if (!data) return;
+        if (data?.authenticated && data?.user) {
+          setCurrentUser(data.user);
+        }
         if (data?.capabilities) {
           setCapabilities({
+            hasGeminiKey: Boolean(data.capabilities.hasGeminiKey),
             hasServerOpenRouterKey: Boolean(data.capabilities.hasServerOpenRouterKey),
             hasStripeConfigured: Boolean(data.capabilities.hasStripeConfigured),
             hasDatabaseConfigured: Boolean(data.capabilities.hasDatabaseConfigured),
@@ -125,8 +163,17 @@ export default function WorkbenchApp() {
         }
       })
       .catch(() => {
-        // Fallback to deterministic demo/simulation status if session probe aborts
+        // ignore aborted probe
       });
+
+    // Handle Stripe redirect return
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('checkout')) {
+        queueMicrotask(() => setActiveModule('access-billing'));
+      }
+    }
+
     return () => controller.abort();
   }, []);
 
@@ -183,9 +230,10 @@ export default function WorkbenchApp() {
         'You are a focused engineering assistant. Cite attached workspace context [Chunk #ID] and state clearly when information is missing.',
       groundingMode: 'strict-grounded',
       temperature: 0.2,
-      selectedModelId: 'meta-llama/llama-3.3-70b-instruct:free',
+      selectedModelId: 'gemini-4-hydrogen',
       customModelId: '',
       autoCascadeRouting: true,
+      routingMode: 'balanced',
       maxTokenBudget: 8192,
       branches: [{ id: branchId, name: 'Main', messages: [] }],
       activeBranchId: branchId,
@@ -195,7 +243,7 @@ export default function WorkbenchApp() {
         id: `agent-${Date.now()}`,
         name: `${name} Agent`,
         role: `${domain} Specialist`,
-        model: 'meta-llama/llama-3.3-70b-instruct:free',
+        model: 'gemini-4-hydrogen',
         systemPrompt: 'Operate strictly within workspace context.',
         temperature: 0.2,
         groundingMode: 'strict-grounded',
@@ -209,14 +257,30 @@ export default function WorkbenchApp() {
     setActiveWorkspaceId(id);
   };
 
-  const showSimulationBanner =
-    !statusNoticeDismissed &&
-    (!capabilities.hasServerOpenRouterKey ||
-      !capabilities.hasStripeConfigured ||
-      !capabilities.hasDatabaseConfigured);
+  const handleSignOut = async () => {
+    try {
+      await fetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // ignore
+    }
+    setCurrentUser(null);
+    setSessionToken(null);
+    setByokKey('');
+    setProxyMode('backend-proxy');
+  };
+
+  const missingKeys = [
+    !capabilities.hasGeminiKey && !capabilities.hasServerOpenRouterKey
+      ? 'GEMINI_API_KEY / OPENROUTER_API_KEY'
+      : null,
+    !capabilities.hasStripeConfigured ? 'STRIPE_SECRET_KEY' : null,
+    !capabilities.hasDatabaseConfigured ? 'DATABASE_URL' : null,
+  ].filter(Boolean);
+
+  const showSimulationBanner = !statusNoticeDismissed && missingKeys.length > 0;
 
   return (
-    <div className="h-screen w-screen overflow-hidden flex bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+    <div className="h-[100dvh] w-full overflow-hidden flex bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
       <Sidebar
         activeModule={activeModule}
         onSelectModule={setActiveModule}
@@ -243,7 +307,10 @@ export default function WorkbenchApp() {
             updateActiveWorkspace((ws) => ({
               ...ws,
               groundingMode: mode,
-              temperature: mode === 'strict-grounded' ? Math.min(ws.temperature, 0.25) : Math.max(ws.temperature, 0.7),
+              temperature:
+                mode === 'strict-grounded'
+                  ? Math.min(ws.temperature, 0.25)
+                  : Math.max(ws.temperature, 0.7),
             }))
           }
           onOpenInspector={() => setInspectorOpen(true)}
@@ -259,24 +326,17 @@ export default function WorkbenchApp() {
               <Info className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
               <span className="truncate sm:whitespace-normal">
                 <strong className="font-semibold text-slate-800 dark:text-slate-100">
-                  Demo Simulation Mode:
+                  Sandbox Fallback Active:
                 </strong>{' '}
-                Running with deterministic fallbacks where optional server keys (
-                {[
-                  !capabilities.hasServerOpenRouterKey ? 'OPENROUTER_API_KEY' : null,
-                  !capabilities.hasStripeConfigured ? 'STRIPE_SECRET_KEY' : null,
-                  !capabilities.hasDatabaseConfigured ? 'DATABASE_URL' : null,
-                ]
-                  .filter(Boolean)
-                  .join(', ')}
-                ) are unset.
+                Optional server keys unset ({missingKeys.join(', ')}). Deterministic simulation
+                handles unconfigured providers.
               </span>
             </div>
             <button
               type="button"
               onClick={() => setStatusNoticeDismissed(true)}
               aria-label="Dismiss simulation mode notice"
-              className="inline-flex items-center justify-center w-6 h-6 rounded hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 shrink-0"
+              className="inline-flex items-center justify-center w-8 h-8 rounded hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 shrink-0"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -288,15 +348,26 @@ export default function WorkbenchApp() {
           {activeModule === 'pro-chat' && (
             <ProChatResearch
               workspace={activeWorkspace}
+              currentUser={currentUser}
               sessionToken={sessionToken}
               byokKey={proxyMode === 'byok-memory' ? byokKey : ''}
               onUpdateWorkspace={updateActiveWorkspace}
               onUpdateWorkspaceById={updateWorkspaceById}
+              onRefreshSession={() => refreshSession()}
+              onNavigateToBilling={() => setActiveModule('access-billing')}
             />
           )}
-          {activeModule === 'app-builder' && <AppBuilderSandbox />}
+          {activeModule === 'app-builder' && (
+            <AppBuilderSandbox workspaceId={activeWorkspace.id} sessionToken={sessionToken} />
+          )}
           {activeModule === 'agent-studio' && (
-            <AgentStudio workspace={activeWorkspace} onUpdateWorkspace={updateActiveWorkspace} />
+            <AgentStudio
+              workspace={activeWorkspace}
+              sessionToken={sessionToken}
+              currentUser={currentUser}
+              onUpdateWorkspace={updateActiveWorkspace}
+              onRefreshSession={() => refreshSession()}
+            />
           )}
           {activeModule === 'access-billing' && (
             <AuthBillingSecurity
@@ -309,12 +380,7 @@ export default function WorkbenchApp() {
                 setCurrentUser(user);
                 setSessionToken(token);
               }}
-              onSignOut={() => {
-                setCurrentUser(null);
-                setSessionToken(null);
-                setByokKey('');
-                setProxyMode('backend-proxy');
-              }}
+              onSignOut={handleSignOut}
               onChangeProxyMode={setProxyMode}
               onChangeByokKey={setByokKey}
               onUpdateUser={setCurrentUser}

@@ -1,19 +1,20 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Check,
   Copy,
   CreditCard,
   Database,
+  ExternalLink,
   KeyRound,
   Lock,
   LogOut,
   ShieldCheck,
   UserCheck,
 } from 'lucide-react';
-import { POSTGRES_SCHEMA_SQL, TIER_QUOTAS } from '@/lib/db-schema';
+import { POSTGRES_SCHEMA_SQL, TIER_QUOTAS, TIER_SPEND_CAPS_USD } from '@/lib/db-schema';
 import { BillingProvider, ProxyMode, UserAccount, UserTier, Workspace } from '@/lib/types';
 
 interface AuthBillingSecurityProps {
@@ -34,6 +35,7 @@ const PRICING_TIERS: Array<{
   audience: string;
   price: string;
   quotaLabel: string;
+  spendCapLabel: string;
   models: string;
   workspaces: string;
 }> = [
@@ -42,7 +44,8 @@ const PRICING_TIERS: Array<{
     audience: 'For individual learners & open-weight explorers',
     price: '$0 / mo',
     quotaLabel: '150,000 tokens / mo',
-    models: 'All OpenRouter :free open-weight models',
+    spendCapLabel: '$0.25 / mo ceiling',
+    models: 'OpenRouter :free + Gemini Flash-Lite/Hydrogen',
     workspaces: 'Up to 5 isolated workspaces',
   },
   {
@@ -50,7 +53,8 @@ const PRICING_TIERS: Array<{
     audience: 'For active developers & grounded researchers',
     price: '$24 / mo',
     quotaLabel: '2,500,000 tokens / mo',
-    models: 'Free open-weight + frontier paid models',
+    spendCapLabel: '$12.00 / mo ceiling',
+    models: 'Free open-weight + Gemini & Pro models',
     workspaces: 'Unlimited workspaces & RAG chunks',
   },
   {
@@ -58,7 +62,8 @@ const PRICING_TIERS: Array<{
     audience: 'For teams shipping custom agents & LoRA exports',
     price: '$79 / mo',
     quotaLabel: '10,000,000 tokens / mo',
-    models: 'Priority Pareto routing + batch eval pipelines',
+    spendCapLabel: '$45.00 / mo ceiling',
+    models: 'Priority Pareto routing + live batch evals',
     workspaces: 'Team RBAC + Stripe/Paddle/Polar metering',
   },
 ];
@@ -84,8 +89,25 @@ export default function AuthBillingSecurity({
 
   const [billingProvider, setBillingProvider] = useState<BillingProvider>('stripe');
   const [billingMessage, setBillingMessage] = useState<string | null>(null);
+  const [checkoutUrl, setCheckoutUrl] = useState<string | null>(null);
   const [billingBusyTier, setBillingBusyTier] = useState<UserTier | null>(null);
   const [copiedSql, setCopiedSql] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const status = params.get('checkout');
+    const tier = params.get('tier');
+    if (status === 'success') {
+      queueMicrotask(() =>
+        setBillingMessage(
+          `Stripe Checkout completed${tier ? ` for ${tier} plan` : ''}. Webhook entitlement updates appear once confirmed.`
+        )
+      );
+    } else if (status === 'cancelled') {
+      queueMicrotask(() => setBillingMessage('Stripe Checkout cancelled. No charge was processed.'));
+    }
+  }, []);
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -117,7 +139,8 @@ export default function AuthBillingSecurity({
 
   const handleCheckout = async (targetTier: UserTier) => {
     setBillingMessage(null);
-    if (!sessionToken) {
+    setCheckoutUrl(null);
+    if (!currentUser) {
       setBillingMessage('Sign up or log in above first to activate a subscription tier.');
       return;
     }
@@ -128,7 +151,7 @@ export default function AuthBillingSecurity({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
+          ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
         },
         body: JSON.stringify({ targetTier, provider: billingProvider }),
       });
@@ -140,11 +163,12 @@ export default function AuthBillingSecurity({
       if (data.user) {
         onUpdateUser(data.user);
       }
-      setBillingMessage(
-        data.checkoutUrl
-          ? `Stripe Test Checkout session created: ${data.checkoutUrl}`
-          : data.message || `Updated plan to ${targetTier}.`
-      );
+      if (data.checkoutUrl) {
+        setCheckoutUrl(data.checkoutUrl);
+        setBillingMessage(`Stripe Checkout session ready for ${targetTier}.`);
+      } else {
+        setBillingMessage(data.message || `Updated plan to ${targetTier}.`);
+      }
     } catch (err) {
       setBillingMessage(err instanceof Error ? err.message : 'Checkout request failed.');
     } finally {
@@ -158,13 +182,20 @@ export default function AuthBillingSecurity({
   const quotaMax = Number.isFinite(rawQuota) && rawQuota > 0 ? rawQuota : TIER_QUOTAS.Free;
   const usagePct = Math.min(100, Math.max(0, Math.round((tokensUsed / quotaMax) * 1000) / 10));
 
+  const spendUsedUsd = currentUser && Number.isFinite(currentUser.spendUsedUsd) ? Math.max(0, currentUser.spendUsedUsd) : 0;
+  const spendCapUsd =
+    currentUser && Number.isFinite(currentUser.spendCapUsd) && currentUser.spendCapUsd > 0
+      ? currentUser.spendCapUsd
+      : TIER_SPEND_CAPS_USD.Free;
+  const spendPct = Math.min(100, Math.max(0, Math.round((spendUsedUsd / spendCapUsd) * 1000) / 10));
+
   return (
-    <div className="h-full overflow-y-auto p-3 sm:p-4 lg:p-6 pb-16 sm:pb-6 space-y-6">
+    <div className="h-full overflow-y-auto p-3 sm:p-4 lg:p-6 pb-[calc(1rem+env(safe-area-inset-bottom))] sm:pb-6 space-y-6">
       {/* Row 1: Auth + API Key Safety */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
         {/* Authentication & Role Profile */}
         <section className="xl:col-span-6 min-w-0 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <UserCheck className="w-4 h-4 text-indigo-500" />
               <h2 className="text-sm font-semibold" style={{ fontFamily: 'var(--font-display)' }}>
@@ -175,7 +206,7 @@ export default function AuthBillingSecurity({
               <button
                 type="button"
                 onClick={onSignOut}
-                className="inline-flex items-center gap-1 text-xs text-slate-500 hover:text-rose-500"
+                className="min-h-[44px] sm:min-h-[32px] inline-flex items-center gap-1 px-2 text-xs text-slate-500 hover:text-rose-500"
               >
                 <LogOut className="w-3.5 h-3.5" />
                 <span>Sign Out</span>
@@ -185,18 +216,17 @@ export default function AuthBillingSecurity({
 
           {currentUser ? (
             <div className="rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4 space-y-3 text-xs">
-              <div className="flex items-center justify-between">
-                <div>
-                  <div className="text-sm font-semibold">{currentUser.name}</div>
-                  <div className="text-slate-500 dark:text-slate-400">{currentUser.email}</div>
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold truncate">{currentUser.name}</div>
+                  <div className="text-slate-500 dark:text-slate-400 truncate">{currentUser.email}</div>
                 </div>
-                <span className="font-mono font-semibold text-indigo-600 dark:text-indigo-400">
-                  Role: {currentUser.role}
+                <span className="font-mono font-semibold text-indigo-600 dark:text-indigo-400 shrink-0">
+                  Tier: {currentUser.role}
                 </span>
               </div>
               <div className="pt-2 border-t border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
-                Session verified via server-signed Bearer token held strictly in memory (never stored
-                in localStorage).
+                Session persisted via HttpOnly HMAC cookie + Neon Postgres (`DATABASE_URL` when configured), with per-tier spend cap derived strictly server-side.
               </div>
             </div>
           ) : (
@@ -205,7 +235,7 @@ export default function AuthBillingSecurity({
                 <button
                   type="button"
                   onClick={() => setAuthTab('register')}
-                  className={`px-3 py-1 text-xs font-medium rounded ${
+                  className={`min-h-[44px] sm:min-h-[32px] px-3 py-1 text-xs font-medium rounded ${
                     authTab === 'register'
                       ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
                       : 'text-slate-500'
@@ -216,7 +246,7 @@ export default function AuthBillingSecurity({
                 <button
                   type="button"
                   onClick={() => setAuthTab('login')}
-                  className={`px-3 py-1 text-xs font-medium rounded ${
+                  className={`min-h-[44px] sm:min-h-[32px] px-3 py-1 text-xs font-medium rounded ${
                     authTab === 'login'
                       ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
                       : 'text-slate-500'
@@ -238,7 +268,7 @@ export default function AuthBillingSecurity({
                       value={name}
                       onChange={(e) => setName(e.target.value)}
                       placeholder="Ada Lovelace"
-                      className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+                      className="w-full min-h-[44px] sm:min-h-[38px] rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
                     />
                   </div>
                 )}
@@ -253,7 +283,7 @@ export default function AuthBillingSecurity({
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     placeholder="builder@company.dev"
-                    className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+                    className="w-full min-h-[44px] sm:min-h-[38px] rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
                   />
                 </div>
                 <div>
@@ -267,14 +297,14 @@ export default function AuthBillingSecurity({
                     minLength={6}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+                    className="w-full min-h-[44px] sm:min-h-[38px] rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
                   />
                 </div>
                 {authError && <p className="text-xs text-rose-500">{authError}</p>}
                 <button
                   type="submit"
                   disabled={authBusy}
-                  className="rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-4 py-2 text-xs font-medium"
+                  className="min-h-[44px] sm:min-h-[38px] rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-4 py-2 text-xs font-medium"
                 >
                   {authBusy
                     ? 'Verifying...'
@@ -292,7 +322,7 @@ export default function AuthBillingSecurity({
           <div className="flex items-center gap-2">
             <Lock className="w-4 h-4 text-emerald-500" />
             <h2 className="text-sm font-semibold" style={{ fontFamily: 'var(--font-display)' }}>
-              API Key & Secret Isolation
+              API Key, Secret Isolation & Spend Caps
             </h2>
           </div>
 
@@ -300,7 +330,7 @@ export default function AuthBillingSecurity({
             <button
               type="button"
               onClick={() => onChangeProxyMode('backend-proxy')}
-              className={`rounded-md border p-3 text-left text-xs transition-colors ${
+              className={`min-h-[44px] rounded-md border p-3 text-left text-xs transition-colors ${
                 proxyMode === 'backend-proxy'
                   ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/30'
                   : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-950'
@@ -311,14 +341,14 @@ export default function AuthBillingSecurity({
                 <span>Backend Proxy Mode</span>
               </div>
               <p className="text-slate-500 dark:text-slate-400 mt-1">
-                Frontend calls /api/chat; OPENROUTER_API_KEY stays strictly in server process.env.
+                Frontend calls `/api/chat`; GEMINI_API_KEY & OPENROUTER_API_KEY stay strictly server-side.
               </p>
             </button>
 
             <button
               type="button"
               onClick={() => onChangeProxyMode('byok-memory')}
-              className={`rounded-md border p-3 text-left text-xs transition-colors ${
+              className={`min-h-[44px] rounded-md border p-3 text-left text-xs transition-colors ${
                 proxyMode === 'byok-memory'
                   ? 'border-amber-500 bg-amber-50 dark:bg-amber-950/30'
                   : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-950'
@@ -349,24 +379,43 @@ export default function AuthBillingSecurity({
                 onChange={(e) => onChangeByokKey(e.target.value)}
                 placeholder="sk-or-v1-... (session memory only)"
                 aria-label="Session-only OpenRouter BYOK key"
-                className="w-full rounded border border-amber-500/40 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs font-mono"
+                className="w-full min-h-[44px] sm:min-h-[36px] rounded border border-amber-500/40 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs font-mono"
               />
             </div>
           )}
 
-          {/* Live Usage Meter */}
-          <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-semibold">Monthly Token & Credit Meter</span>
-              <span className="font-mono tabular-nums">
-                {tokensUsed.toLocaleString()} / {quotaMax.toLocaleString()} ({usagePct}%)
-              </span>
+          {/* Live Usage & Spend Cap Meters */}
+          <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-3">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold">Monthly Token Quota</span>
+                <span className="font-mono tabular-nums">
+                  {tokensUsed.toLocaleString()} / {quotaMax.toLocaleString()} ({usagePct}%)
+                </span>
+              </div>
+              <div className="h-2.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full bg-indigo-600 transition-all duration-200"
+                  style={{ width: `${usagePct}%` }}
+                />
+              </div>
             </div>
-            <div className="h-2.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-              <div
-                className="h-full bg-indigo-600 transition-all duration-200"
-                style={{ width: `${usagePct}%` }}
-              />
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold">Atomic Server-Side Spend Cap</span>
+                <span className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                  ${spendUsedUsd.toFixed(4)} / ${spendCapUsd.toFixed(2)} ({spendPct}%)
+                </span>
+              </div>
+              <div className="h-2.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-200 ${
+                    spendPct >= 90 ? 'bg-rose-500' : 'bg-emerald-500'
+                  }`}
+                  style={{ width: `${spendPct}%` }}
+                />
+              </div>
             </div>
           </div>
         </section>
@@ -389,7 +438,7 @@ export default function AuthBillingSecurity({
           >
             {(
               [
-                { id: 'stripe', label: 'Stripe Test Mode (Free)' },
+                { id: 'stripe', label: 'Stripe Test Mode' },
                 { id: 'paddle', label: 'Paddle Webhook' },
                 { id: 'polar', label: 'Polar Webhook' },
               ] as const
@@ -398,7 +447,7 @@ export default function AuthBillingSecurity({
                 key={opt.id}
                 type="button"
                 onClick={() => setBillingProvider(opt.id)}
-                className={`px-2.5 py-1 rounded font-medium transition-colors whitespace-nowrap ${
+                className={`min-h-[44px] sm:min-h-[32px] px-2.5 py-1 rounded font-medium transition-colors whitespace-nowrap ${
                   billingProvider === opt.id
                     ? 'bg-white dark:bg-slate-800 text-indigo-600 dark:text-indigo-400 shadow-xs'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -413,18 +462,30 @@ export default function AuthBillingSecurity({
         <div className="rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs text-slate-600 dark:text-slate-300 flex flex-wrap items-center justify-between gap-2">
           <span>
             <strong className="font-semibold text-slate-800 dark:text-slate-100">
-              Stripe Test Mode:
+              Stripe Inline `price_data`:
             </strong>{' '}
-            Free to test without a live card (<code className="font-mono">sk_test_...</code> or zero-key sandbox). Webhook route{' '}
-            <code className="font-mono">/api/billing/webhook</code> verifies{' '}
-            <code className="font-mono">stripe-signature</code>,{' '}
-            <code className="font-mono">paddle-signature</code>, and{' '}
-            <code className="font-mono">webhook-signature</code> (Polar).
+            Pro $24/mo · Builder $79/mo (<code className="font-mono">STRIPE_SECRET_KEY</code> or zero-key sandbox). Webhook{' '}
+            <code className="font-mono">/api/billing/webhook</code> enforces HMAC verification &amp; idempotent <code className="font-mono">event_id</code> deduplication.
           </span>
-          {billingMessage && (
-            <span className="text-xs text-indigo-600 dark:text-indigo-400 font-medium break-words">
-              {billingMessage}
-            </span>
+          {(billingMessage || checkoutUrl) && (
+            <div className="flex flex-wrap items-center gap-2">
+              {billingMessage && (
+                <span className="text-xs text-indigo-600 dark:text-indigo-400 font-medium break-words">
+                  {billingMessage}
+                </span>
+              )}
+              {checkoutUrl && (
+                <a
+                  href={checkoutUrl}
+                  target="_top"
+                  rel="noopener noreferrer"
+                  className="min-h-[44px] sm:min-h-[32px] inline-flex items-center gap-1 rounded bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-1 text-xs font-medium whitespace-nowrap"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Proceed to Stripe Checkout</span>
+                </a>
+              )}
+            </div>
           )}
         </div>
 
@@ -451,6 +512,10 @@ export default function AuthBillingSecurity({
                       <dt className="text-slate-500">Quota</dt>
                       <dd className="font-mono tabular-nums font-medium">{plan.quotaLabel}</dd>
                     </div>
+                    <div className="flex justify-between">
+                      <dt className="text-slate-500">Spend Cap</dt>
+                      <dd className="font-mono tabular-nums font-medium">{plan.spendCapLabel}</dd>
+                    </div>
                     <div className="flex justify-between gap-2">
                       <dt className="text-slate-500">Models</dt>
                       <dd className="text-right">{plan.models}</dd>
@@ -466,7 +531,7 @@ export default function AuthBillingSecurity({
                   type="button"
                   disabled={isCurrent || billingBusyTier === plan.tier}
                   onClick={() => handleCheckout(plan.tier)}
-                  className={`w-full rounded-md py-2 text-xs font-medium transition-colors ${
+                  className={`min-h-[44px] sm:min-h-[38px] w-full rounded-md py-2 text-xs font-medium transition-colors ${
                     isCurrent
                       ? 'border border-indigo-500/40 text-indigo-600 dark:text-indigo-400 cursor-default'
                       : 'bg-indigo-600 hover:bg-indigo-700 text-white'
@@ -484,13 +549,13 @@ export default function AuthBillingSecurity({
         </div>
       </section>
 
-      {/* Row 3: PostgreSQL / Supabase Schema Specification */}
+      {/* Row 3: Neon Postgres Production Schema */}
       <section className="min-w-0 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
         <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-50 dark:bg-slate-950">
           <div className="flex items-center gap-2 text-sm font-semibold min-w-0">
             <Database className="w-4 h-4 text-indigo-500 shrink-0" />
             <span className="truncate sm:whitespace-normal">
-              PostgreSQL / Supabase Production Schema (7 Tables)
+              Neon Postgres Production Schema (DATABASE_URL · Idempotent Additive Migrations)
             </span>
           </div>
           <button
@@ -500,7 +565,7 @@ export default function AuthBillingSecurity({
               setCopiedSql(true);
               setTimeout(() => setCopiedSql(false), 1600);
             }}
-            className="inline-flex items-center gap-1.5 rounded border border-slate-200 dark:border-slate-700 px-3 py-1 text-xs font-medium bg-white dark:bg-slate-900 shrink-0"
+            className="min-h-[44px] sm:min-h-[32px] inline-flex items-center gap-1.5 rounded border border-slate-200 dark:border-slate-700 px-3 py-1 text-xs font-medium bg-white dark:bg-slate-900 shrink-0"
           >
             {copiedSql ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
             <span>{copiedSql ? 'Copied SQL' : 'Copy SQL Schema'}</span>

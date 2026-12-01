@@ -81,9 +81,9 @@ export default function Sidebar({
             type="button"
             onClick={onCloseMobile}
             aria-label="Close navigation menu"
-            className="md:hidden inline-flex items-center justify-center w-8 h-8 rounded-md text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
+            className="md:hidden inline-flex items-center justify-center w-11 h-11 rounded-md text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
           >
-            <X className="w-4 h-4" />
+            <X className="w-5 h-5" />
           </button>
         </div>
       </div>
@@ -160,7 +160,7 @@ export default function Sidebar({
       </nav>
 
       {/* Bottom Controls: Theme & User */}
-      <div className="p-3 pb-16 border-t border-slate-200 dark:border-slate-800 space-y-2">
+      <div className="p-3 pb-[calc(1rem+env(safe-area-inset-bottom))] md:pb-4 border-t border-slate-200 dark:border-slate-800 space-y-2">
         <button
           type="button"
           onClick={onToggleTheme}
