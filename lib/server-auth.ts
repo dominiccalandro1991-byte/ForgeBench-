@@ -21,13 +21,113 @@ function getSigningKey(): string {
   return globalForAuth.__forgeBenchSessionKey!;
 }
 
-export function hashPassword(password: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `${salt}:${derived}`;
+const PBKDF2_PREFIX = 'pbkdf2';
+const PBKDF2_ITERATIONS = 100_000;
+const PBKDF2_MIN_ITERATIONS = 10_000;
+const PBKDF2_MAX_ITERATIONS = 600_000;
+const PBKDF2_SALT_BYTES = 16;
+const PBKDF2_KEY_BITS = 256;
+
+function bytesToHex(bytes: Uint8Array): string {
+  let hex = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    hex += bytes[i]!.toString(16).padStart(2, '0');
+  }
+  return hex;
 }
 
-export function verifyPassword(password: string, storedHash: string): boolean {
+function hexToBytes(hex: string): Uint8Array | null {
+  if (!hex || hex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(hex)) {
+    return null;
+  }
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i += 1) {
+    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function timingSafeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a[i]! ^ b[i]!;
+  }
+  return diff === 0;
+}
+
+async function derivePbkdf2Bits(
+  password: string,
+  salt: Uint8Array,
+  iterations: number
+): Promise<Uint8Array> {
+  const subtle = globalThis.crypto.subtle;
+  const encoder = new TextEncoder();
+  const saltCopy = new Uint8Array(salt.byteLength);
+  saltCopy.set(salt);
+  const keyMaterial = await subtle.importKey(
+    'raw',
+    encoder.encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+  const derived = await subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt: saltCopy,
+      iterations,
+      hash: 'SHA-256',
+    },
+    keyMaterial,
+    PBKDF2_KEY_BITS
+  );
+  return new Uint8Array(derived);
+}
+
+/**
+ * Returns true when a stored password hash uses the legacy scrypt format (`salt:keyHex`)
+ * or a PBKDF2 iteration count lower than the current target.
+ */
+export function needsPasswordRehash(storedHash: string): boolean {
+  if (!storedHash.startsWith(`${PBKDF2_PREFIX}$`)) return true;
+  const parts = storedHash.split('$');
+  if (parts.length !== 4) return false;
+  const iterations = Number.parseInt(parts[1] || '', 10);
+  if (!Number.isFinite(iterations)) return false;
+  return iterations < PBKDF2_ITERATIONS;
+}
+
+export async function hashPassword(password: string): Promise<string> {
+  const salt = new Uint8Array(PBKDF2_SALT_BYTES);
+  globalThis.crypto.getRandomValues(salt);
+  const derived = await derivePbkdf2Bits(password, salt, PBKDF2_ITERATIONS);
+  return `${PBKDF2_PREFIX}$${PBKDF2_ITERATIONS}$${bytesToHex(salt)}$${bytesToHex(derived)}`;
+}
+
+export async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
+  if (storedHash.startsWith(`${PBKDF2_PREFIX}$`)) {
+    const parts = storedHash.split('$');
+    if (parts.length !== 4) return false;
+    const [, iterRaw, saltHex, hashHex] = parts;
+    const iterations = Number.parseInt(iterRaw || '', 10);
+    if (
+      !Number.isFinite(iterations) ||
+      iterations < PBKDF2_MIN_ITERATIONS ||
+      iterations > PBKDF2_MAX_ITERATIONS
+    ) {
+      return false;
+    }
+    const salt = hexToBytes(saltHex || '');
+    const expected = hexToBytes(hashHex || '');
+    if (!salt || !expected || expected.length !== PBKDF2_KEY_BITS / 8) {
+      return false;
+    }
+    const derived = await derivePbkdf2Bits(password, salt, iterations);
+    return timingSafeEqualBytes(expected, derived);
+  }
+
+  // Legacy scrypt fallback for transparent upgrade on login
   const parts = storedHash.split(':');
   if (parts.length !== 2) return false;
   const [salt, keyHex] = parts;

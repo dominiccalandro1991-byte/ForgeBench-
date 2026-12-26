@@ -2,9 +2,12 @@ import type {NextConfig} from 'next';
 
 const nextConfig: NextConfig = {
   reactStrictMode: true,
-  eslint: {
-    ignoreDuringBuilds: true,
-  },
+  allowedDevOrigins: [
+    '127.0.0.1',
+    'ais-dev-3tyozdagb4tqx4esq2j7py-698342204679.us-east1.run.app',
+    'ais-pre-3tyozdagb4tqx4esq2j7py-698342204679.us-east1.run.app',
+  ],
+  turbopack: {},
   typescript: {
     ignoreBuildErrors: false,
   },

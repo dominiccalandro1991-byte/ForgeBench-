@@ -63,7 +63,7 @@ export default function ContextInspectorDrawer({
             type="button"
             onClick={onClose}
             aria-label="Close context inspector"
-            className="inline-flex items-center justify-center w-8 h-8 rounded-md text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 sm:w-8 sm:h-8 rounded-md text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
@@ -276,7 +276,7 @@ export default function ContextInspectorDrawer({
               onResetWorkspace();
               onClose();
             }}
-            className="inline-flex items-center justify-center gap-2 rounded-md bg-rose-600 hover:bg-rose-700 text-white px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap"
+            className="inline-flex items-center justify-center gap-2 min-h-[44px] sm:min-h-0 rounded-md bg-rose-600 hover:bg-rose-700 text-white px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap"
           >
             <RotateCcw className="w-3.5 h-3.5" />
             <span>Clean Workspace Reset</span>
@@ -284,7 +284,7 @@ export default function ContextInspectorDrawer({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-md border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+            className="inline-flex items-center justify-center min-h-[44px] sm:min-h-0 rounded-md border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
           >
             Close
           </button>

@@ -73,7 +73,7 @@ export default function TopWorkspaceBar({
           <button
             type="button"
             onClick={() => onChangeGroundingMode('strict-grounded')}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+            className={`inline-flex items-center gap-1.5 min-h-[44px] px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
               workspace.groundingMode === 'strict-grounded'
                 ? 'bg-white dark:bg-slate-800 text-emerald-700 dark:text-emerald-400 shadow-xs'
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -85,7 +85,7 @@ export default function TopWorkspaceBar({
           <button
             type="button"
             onClick={() => onChangeGroundingMode('creative')}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+            className={`inline-flex items-center gap-1.5 min-h-[44px] px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
               workspace.groundingMode === 'creative'
                 ? 'bg-white dark:bg-slate-800 text-amber-700 dark:text-amber-400 shadow-xs'
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'

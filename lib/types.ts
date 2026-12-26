@@ -227,7 +227,7 @@ export interface AppVersion {
 export interface Workspace {
   id: string;
   name: string;
-  domain: 'Coding' | 'Research' | 'Music & Creative' | 'Business' | 'Custom';
+  domain: 'Coding' | 'Research' | 'Business' | 'Custom';
   description: string;
   pinnedSystemPrompt: string;
   groundingMode: GroundingMode;

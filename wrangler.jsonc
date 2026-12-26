@@ -10,5 +10,18 @@
   },
   "observability": {
     "enabled": true
-  }
+  },
+  "limits": {
+    "cpu_ms": 30000
+  },
+  "ratelimits": [
+    {
+      "name": "GUEST_RATE_LIMITER",
+      "namespace_id": "1001",
+      "simple": {
+        "limit": 40,
+        "period": 60
+      }
+    }
+  ]
 }

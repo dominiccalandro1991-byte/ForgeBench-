@@ -47,7 +47,7 @@ export async function POST(req: NextRequest) {
   const record = await createUser({
     email,
     name: parsed.data.name || 'Builder User',
-    passwordHash: hashPassword(parsed.data.password),
+    passwordHash: await hashPassword(parsed.data.password),
   });
 
   const token = signSessionToken(record);

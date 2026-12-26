@@ -460,12 +460,12 @@ export default function AuthBillingSecurity({
         </div>
 
         <div className="rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs text-slate-600 dark:text-slate-300 flex flex-wrap items-center justify-between gap-2">
-          <span>
+          <span className="min-w-0 break-words">
             <strong className="font-semibold text-slate-800 dark:text-slate-100">
               Stripe Inline `price_data`:
             </strong>{' '}
-            Pro $24/mo · Builder $79/mo (<code className="font-mono">STRIPE_SECRET_KEY</code> or zero-key sandbox). Webhook{' '}
-            <code className="font-mono">/api/billing/webhook</code> enforces HMAC verification &amp; idempotent <code className="font-mono">event_id</code> deduplication.
+            Pro $24/mo · Builder $79/mo (<code className="font-mono break-all">STRIPE_SECRET_KEY</code> or zero-key sandbox). Webhook{' '}
+            <code className="font-mono break-all">/api/billing/webhook</code> enforces HMAC verification &amp; idempotent <code className="font-mono break-all">event_id</code> deduplication.
           </span>
           {(billingMessage || checkoutUrl) && (
             <div className="flex flex-wrap items-center gap-2">

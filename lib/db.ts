@@ -271,6 +271,28 @@ export async function updateUserSubscriptionStatus(params: {
 }
 
 /**
+ * Persists an upgraded password hash (e.g., transparent legacy scrypt -> Web Crypto PBKDF2 re-hash on login).
+ */
+export async function updateUserPasswordHash(userId: string, passwordHash: string): Promise<void> {
+  const pool = await requireNeonOrDevStore();
+  if (pool) {
+    await pool.query(
+      `UPDATE users
+       SET password_hash = $1,
+           updated_at = NOW()
+       WHERE id = $2`,
+      [passwordHash, userId]
+    );
+    return;
+  }
+
+  const user = serverStore.usersById.get(userId);
+  if (user) {
+    user.passwordHash = passwordHash;
+  }
+}
+
+/**
  * Atomically checks and reserves token quota & USD spend cap BEFORE upstream LLM invocation.
  */
 export async function reserveSpendAndQuotaAtomic(params: {

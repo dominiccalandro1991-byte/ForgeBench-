@@ -162,43 +162,6 @@ export const INITIAL_WORKSPACES: Workspace[] = [
     tokensUsed: 420,
   },
   {
-    id: 'ws-creative',
-    name: 'Music & Creative Lab',
-    domain: 'Music & Creative',
-    description: 'Isolated creative sandbox for lyric structure, arrangement prompts, and synth patch notes.',
-    pinnedSystemPrompt:
-      'You are an experimental sound designer and lyric collaborator. Explore vivid metaphors and rhythmic structures.',
-    groundingMode: 'creative',
-    temperature: 0.75,
-    selectedModelId: 'qwen/qwen-2.5-72b-instruct:free',
-    customModelId: '',
-    maxTokenBudget: 8192,
-    activeBranchId: 'branch-main-creative',
-    branches: [
-      {
-        id: 'branch-main-creative',
-        name: 'Main',
-        messages: [],
-      },
-    ],
-    knowledgeChunks: [],
-    activeAgent: {
-      schemaVersion: '1.0',
-      id: 'agent-synth-director',
-      name: 'Synth & Arrangement Director',
-      role: 'Creative Sound Collaborator',
-      model: 'qwen/qwen-2.5-72b-instruct:free',
-      systemPrompt:
-        'Help compose modular synth patch sheets, chord progressions, and concise song structures.',
-      temperature: 0.75,
-      groundingMode: 'creative',
-      tools: ['chord_voicing'],
-      guardrails: ['Keep arrangement notes actionable with BPM and key signatures'],
-    },
-    promptSnapshots: [],
-    tokensUsed: 180,
-  },
-  {
     id: 'ws-business',
     name: 'Product & Pricing Ops',
     domain: 'Business',

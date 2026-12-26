@@ -41,7 +41,13 @@ import {
   getSandboxPreview,
   updateUserTierAndQuota,
 } from './db';
-import { hashPassword, signSessionToken, verifyPassword, verifySessionToken } from './server-auth';
+import {
+  hashPassword,
+  needsPasswordRehash,
+  signSessionToken,
+  verifyPassword,
+  verifySessionToken,
+} from './server-auth';
 import { POSTGRES_SCHEMA_SQL, TIER_QUOTAS, TIER_SPEND_CAPS_USD } from './db-schema';
 import { POST as checkoutPost } from '../app/api/billing/checkout/route';
 import { POST as webhookPost } from '../app/api/billing/webhook/route';
@@ -229,10 +235,20 @@ test('compileSandboxedSrcDoc injects strict CSP and strips external scripts & ne
   assert.ok(doc.includes('console.log("ok")'));
 });
 
-test('scrypt password hashing and HMAC session tokens verify round-trip', () => {
-  const hash = hashPassword('correct-horse-battery-staple');
-  assert.equal(verifyPassword('correct-horse-battery-staple', hash), true);
-  assert.equal(verifyPassword('wrong-password', hash), false);
+test('Web Crypto PBKDF2 password hashing, legacy scrypt re-hash, and HMAC session tokens verify round-trip', async () => {
+  const hash = await hashPassword('correct-horse-battery-staple');
+  assert.ok(hash.startsWith('pbkdf2$100000$'));
+  assert.equal(needsPasswordRehash(hash), false);
+  assert.equal(await verifyPassword('correct-horse-battery-staple', hash), true);
+  assert.equal(await verifyPassword('wrong-password', hash), false);
+
+  // Verify legacy scryptSync hash verifies cleanly and flags transparent re-hash upgrade
+  const legacySalt = crypto.randomBytes(16).toString('hex');
+  const legacyDerived = crypto.scryptSync('legacy-pass-123', legacySalt, 64).toString('hex');
+  const legacyHash = `${legacySalt}:${legacyDerived}`;
+  assert.equal(needsPasswordRehash(legacyHash), true);
+  assert.equal(await verifyPassword('legacy-pass-123', legacyHash), true);
+  assert.equal(await verifyPassword('wrong-password', legacyHash), false);
 
   const token = signSessionToken({
     id: 'u1',
@@ -417,7 +433,7 @@ test('claimWebhookEventId deduplicates replays, reserveSpendAndQuotaAtomic block
   const user = await createUser({
     email: `cap-test-${Date.now()}@forgebench.local`,
     name: 'Cap Tester',
-    passwordHash: hashPassword('test-pass-123'),
+    passwordHash: await hashPassword('test-pass-123'),
   });
   const okReserve = await reserveSpendAndQuotaAtomic({
     userId: user.id,
@@ -534,7 +550,7 @@ test('Stripe webhooks enforce 256 KB cap, downgrade on customer.subscription.del
     const user = await createUser({
       email: `stripe-lifecycle-${Date.now()}@forgebench.local`,
       name: 'Stripe Lifecycle User',
-      passwordHash: hashPassword('test-pass-123'),
+      passwordHash: await hashPassword('test-pass-123'),
     });
     const customerId = `cus_test_${Date.now()}`;
 
@@ -652,7 +668,7 @@ test('POST /api/chat reserves activeModelMeta cost on manual override and skips 
   const user = await createUser({
     email: `override-test-${Date.now()}@forgebench.local`,
     name: 'Override Tester',
-    passwordHash: hashPassword('test-pass-123'),
+    passwordHash: await hashPassword('test-pass-123'),
   });
   const upgraded = await updateUserTierAndQuota({ userId: user.id, tier: 'Pro' });
   assert.ok(upgraded);
@@ -691,7 +707,7 @@ test('POST /api/chat reserves activeModelMeta cost on manual override and skips 
   const cappedUser = await createUser({
     email: `capped-byok-${Date.now()}@forgebench.local`,
     name: 'Capped BYOK User',
-    passwordHash: hashPassword('test-pass-123'),
+    passwordHash: await hashPassword('test-pass-123'),
   });
   await updateUserTierAndQuota({ userId: cappedUser.id, tier: 'Free' });
   await reserveSpendAndQuotaAtomic({
@@ -786,7 +802,7 @@ test('Stripe downgrade-to-Free cancels active Stripe subscription before DB down
     const user = await createUser({
       email: `downgrade-cancel-${Date.now()}@forgebench.local`,
       name: 'Downgrade User',
-      passwordHash: hashPassword('test-pass-123'),
+      passwordHash: await hashPassword('test-pass-123'),
     });
     const custId = `cus_downgrade_${Date.now()}`;
     const proUser = await updateUserTierAndQuota({
@@ -1019,7 +1035,7 @@ test('POST /api/chat reconciles actual billed SSE usage cost (under-estimate del
     const user = await createUser({
       email: `reconcile-${Date.now()}@forgebench.local`,
       name: 'Reconcile User',
-      passwordHash: hashPassword('test-pass-123'),
+      passwordHash: await hashPassword('test-pass-123'),
     });
     const proUser = await updateUserTierAndQuota({ userId: user.id, tier: 'Pro' });
     assert.ok(proUser);
@@ -1103,7 +1119,7 @@ test('POST /api/generate-app refunds reservation on local preset fallback', asyn
     const user = await createUser({
       email: `gen-refund-${Date.now()}@forgebench.local`,
       name: 'Gen Refund',
-      passwordHash: hashPassword('test-pass-123'),
+      passwordHash: await hashPassword('test-pass-123'),
     });
     const token = signSessionToken(user);
     const res = await generateAppPost(
@@ -1129,7 +1145,7 @@ test('P-CAP-01 concurrent Free cap race never exceeds $0.100001 and P-CAP-03 ded
   const capUser = await createUser({
     email: `pcap01-${Date.now()}@forgebench.local`,
     name: 'Cap Race User',
-    passwordHash: hashPassword('test-pass-123'),
+    passwordHash: await hashPassword('test-pass-123'),
   });
   await reserveSpendAndQuotaAtomic({
     userId: capUser.id,
@@ -1210,7 +1226,7 @@ test('auth/register normalizes email with trim/lowercase/NFC and session/telemet
   await createUser({
     email: `  ${nfdEmail}  `,
     name: 'Emile NFC',
-    passwordHash: hashPassword('strong-password-123'),
+    passwordHash: await hashPassword('strong-password-123'),
   });
   const foundNfc = await findUserByEmail(nfdEmail.normalize('NFC').toLowerCase());
   assert.ok(foundNfc);

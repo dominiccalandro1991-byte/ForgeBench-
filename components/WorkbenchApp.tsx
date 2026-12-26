@@ -336,7 +336,7 @@ export default function WorkbenchApp() {
               type="button"
               onClick={() => setStatusNoticeDismissed(true)}
               aria-label="Dismiss simulation mode notice"
-              className="inline-flex items-center justify-center w-8 h-8 rounded hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 shrink-0"
+              className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 sm:w-8 sm:h-8 rounded hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 shrink-0"
             >
               <X className="w-3.5 h-3.5" />
             </button>

@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { findUserByEmail } from '@/lib/db';
+import { findUserByEmail, updateUserPasswordHash } from '@/lib/db';
 import {
   attachSessionCookie,
+  hashPassword,
+  needsPasswordRehash,
   signSessionToken,
   toPublicAccount,
   verifyPassword,
@@ -35,8 +37,20 @@ export async function POST(req: NextRequest) {
   }
 
   const record = await findUserByEmail(parsed.data.email.trim().toLowerCase().normalize('NFC'));
-  if (!record || !verifyPassword(parsed.data.password, record.passwordHash)) {
+  if (!record || !(await verifyPassword(parsed.data.password, record.passwordHash))) {
     return NextResponse.json({ error: 'Invalid email or password.' }, { status: 401 });
+  }
+
+  if (needsPasswordRehash(record.passwordHash)) {
+    try {
+      const upgradedHash = await hashPassword(parsed.data.password);
+      await updateUserPasswordHash(record.id, upgradedHash);
+    } catch (err) {
+      console.error(
+        '[ForgeBench Auth] Password re-hash upgrade skipped:',
+        err instanceof Error ? err.message : 'unknown error'
+      );
+    }
   }
 
   const token = signSessionToken(record);

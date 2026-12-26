@@ -47,8 +47,12 @@ const chatRequestSchema = z.object({
   citations: z.array(z.any()).optional(),
 });
 
-// Stage-1 NOTE: globalThis.__forgeBenchGuestUsage is PER-ISOLATE ONLY (not shared across edge isolates).
-// Stage-2 Cloudflare deployment MUST swap in a distributed adapter (Rate Limiting binding, KV, or Durable Object).
+// Stage-2: Prefer Cloudflare Workers native Rate Limiting binding (GUEST_RATE_LIMITER)
+// shared across the edge PoP, with safe fallback to isolate memory in Node.js dev/test.
+interface CfRateLimitBinding {
+  limit(options: { key: string }): Promise<{ success: boolean }>;
+}
+
 export interface GuestRateLimitResult {
   allowed: boolean;
   retryAfterSec?: number;
@@ -68,6 +72,27 @@ if (!globalForGuest.__forgeBenchGuestUsage) {
 const GUEST_WINDOW_MS = 3600_000;
 const GUEST_MAX_REQUESTS_PER_HOUR = 40;
 const MAX_GUEST_MAP_ENTRIES = 10_000;
+
+function isCfRateLimitBinding(value: unknown): value is CfRateLimitBinding {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'limit' in value &&
+    typeof (value as { limit?: unknown }).limit === 'function'
+  );
+}
+
+async function resolveCfGuestRateLimiter(): Promise<CfRateLimitBinding | null> {
+  try {
+    const cfMod = await import('@opennextjs/cloudflare');
+    const ctx = await cfMod.getCloudflareContext({ async: true });
+    const envRecord = ctx?.env as unknown as Record<string, unknown> | undefined;
+    const binding = envRecord?.GUEST_RATE_LIMITER;
+    return isCfRateLimitBinding(binding) ? binding : null;
+  } catch {
+    return null;
+  }
+}
 
 const inMemoryIsolateGuestLimiter: GuestRateLimiter = {
   async check(ip: string): Promise<GuestRateLimitResult> {
@@ -97,6 +122,24 @@ const inMemoryIsolateGuestLimiter: GuestRateLimiter = {
     }
     existing.requests += 1;
     return { allowed: true, store: 'memory-isolate' };
+  },
+};
+
+const guestRateLimiter: GuestRateLimiter = {
+  async check(ip: string): Promise<GuestRateLimitResult> {
+    const cfBinding = await resolveCfGuestRateLimiter();
+    if (cfBinding) {
+      try {
+        const outcome = await cfBinding.limit({ key: `guest:${ip}` });
+        if (!outcome.success) {
+          return { allowed: false, retryAfterSec: 60, store: 'cloudflare-binding' };
+        }
+        return { allowed: true, store: 'cloudflare-binding' };
+      } catch {
+        // Fall through to isolate limiter if binding call fails transiently
+      }
+    }
+    return inMemoryIsolateGuestLimiter.check(ip);
   },
 };
 
@@ -341,10 +384,11 @@ export async function POST(req: NextRequest) {
     didReserve = true;
   } else if (!hasByokKey) {
     const ip =
+      req.headers.get('cf-connecting-ip') ||
       req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
       req.headers.get('x-real-ip') ||
       'local-guest';
-    const limitResult = await inMemoryIsolateGuestLimiter.check(ip);
+    const limitResult = await guestRateLimiter.check(ip);
     if (!limitResult.allowed) {
       return NextResponse.json(
         {

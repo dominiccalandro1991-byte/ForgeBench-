@@ -74,7 +74,7 @@ export default function WorkspaceSwitcherModal({
             type="button"
             onClick={onClose}
             aria-label="Close workspace switcher"
-            className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400"
+            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 sm:p-1.5 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
@@ -134,23 +134,22 @@ export default function WorkspaceSwitcherModal({
               onChange={(e) => setNewName(e.target.value)}
               placeholder="e.g., Rust Microservice Audit"
               aria-label="New workspace name"
-              className="flex-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              className="flex-1 min-h-[44px] sm:min-h-0 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-base sm:text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
             />
             <select
               value={newDomain}
               onChange={(e) => setNewDomain(e.target.value as Workspace['domain'])}
               aria-label="New workspace domain"
-              className="rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs"
+              className="min-h-[44px] sm:min-h-0 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-base sm:text-xs"
             >
               <option value="Coding">Coding</option>
               <option value="Research">Research</option>
-              <option value="Music & Creative">Music & Creative</option>
               <option value="Business">Business</option>
               <option value="Custom">Custom</option>
             </select>
             <button
               type="submit"
-              className="rounded-md bg-indigo-600 hover:bg-indigo-700 text-white px-3.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0"
+              className="inline-flex items-center justify-center min-h-[44px] sm:min-h-0 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white px-3.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0"
             >
               Create
             </button>

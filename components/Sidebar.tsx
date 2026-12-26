@@ -59,7 +59,7 @@ export default function Sidebar({
   const sidebarContent = (
     <div className="flex h-full flex-col bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 select-none">
       {/* Brand Row */}
-      <div className="flex h-14 items-center justify-between px-4 border-b border-slate-200 dark:border-slate-800 shrink-0">
+      <div className={`flex h-14 items-center border-b border-slate-200 dark:border-slate-800 shrink-0 ${collapsed ? 'justify-center px-2' : 'justify-between px-4'}`}>
         {!collapsed && (
           <span
             className="text-base font-bold tracking-tight whitespace-nowrap"
@@ -68,12 +68,12 @@ export default function Sidebar({
             ForgeBench
           </span>
         )}
-        <div className="flex items-center gap-1 ml-auto">
+        <div className={`flex items-center gap-1 ${collapsed ? '' : 'ml-auto'}`}>
           <button
             type="button"
             onClick={onToggleCollapse}
             aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-            className="hidden md:inline-flex items-center justify-center w-8 h-8 rounded-md text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+            className="hidden md:inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
           >
             {collapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
           </button>
@@ -97,7 +97,7 @@ export default function Sidebar({
               <button
                 type="button"
                 onClick={onOpenSwitcher}
-                className="font-mono text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline whitespace-nowrap"
+                className="min-h-[44px] sm:min-h-0 inline-flex items-center font-mono text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline whitespace-nowrap"
               >
                 Switch (⌘K)
               </button>
@@ -124,7 +124,7 @@ export default function Sidebar({
             onClick={onOpenSwitcher}
             aria-label="Open workspace switcher"
             title={`Workspace: ${activeWorkspace.name}`}
-            className="w-full flex items-center justify-center h-9 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-300 hover:border-indigo-500 transition-colors"
+            className="w-full flex items-center justify-center min-h-[44px] rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-300 hover:border-indigo-500 transition-colors"
           >
             <FolderKanban className="w-4 h-4" />
           </button>
@@ -165,7 +165,7 @@ export default function Sidebar({
           type="button"
           onClick={onToggleTheme}
           aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
-          className={`w-full flex items-center gap-2.5 rounded-md px-3 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap ${
+          className={`w-full flex items-center gap-2.5 min-h-[44px] rounded-md px-3 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap ${
             collapsed ? 'justify-center px-0' : ''
           }`}
         >
