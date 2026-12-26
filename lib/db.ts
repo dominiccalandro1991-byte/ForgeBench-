@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { Pool } from 'pg';
+import { Pool } from '@neondatabase/serverless';
 import {
   POSTGRES_SCHEMA_SQL,
   serverStore,
@@ -30,17 +30,13 @@ function getPool(): Pool | null {
   if (!connStr) return null;
 
   if (!globalForPg.__forgeBenchPgPool) {
-    const needsSsl =
-      connStr.includes('neon.tech') ||
-      connStr.includes('sslmode=require') ||
-      process.env.NODE_ENV === 'production';
-
+    // @neondatabase/serverless connects over HTTPS/WebSockets with TLS verified by default,
+    // compatible with both Cloudflare Workers and Node.js runtimes.
     globalForPg.__forgeBenchPgPool = new Pool({
       connectionString: connStr,
       max: 8,
       idleTimeoutMillis: 20_000,
       connectionTimeoutMillis: 6_000,
-      ssl: needsSsl ? { rejectUnauthorized: false } : undefined,
     });
   }
   return globalForPg.__forgeBenchPgPool;
@@ -68,6 +64,24 @@ export async function ensureNeonSchema(): Promise<boolean> {
   return globalForPg.__forgeBenchSchemaReady;
 }
 
+/**
+ * Ensures database operations NEVER silently fall back to isolate-local
+ * `globalThis.serverStore` in production when DATABASE_URL is unset or unreachable.
+ */
+async function requireNeonOrDevStore(): Promise<Pool | null> {
+  if (await ensureNeonSchema()) {
+    return getPool()!;
+  }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error(
+      isNeonDatabaseConfigured()
+        ? 'DATABASE_UNAVAILABLE: Neon PostgreSQL connection failed; in-memory serverStore fallback is disabled in production.'
+        : 'DATABASE_URL_REQUIRED: DATABASE_URL must be configured in production; in-memory serverStore fallback is disabled.'
+    );
+  }
+  return null;
+}
+
 function mapUserRow(row: Record<string, unknown>): StoredUserRecord {
   const role: UserTier =
     row.role === 'Builder' ? 'Builder' : row.role === 'Pro' ? 'Pro' : 'Free';
@@ -87,6 +101,8 @@ function mapUserRow(row: Record<string, unknown>): StoredUserRecord {
         ? 'active'
         : row.subscription_status === 'past_due'
         ? 'past_due'
+        : row.subscription_status === 'canceled'
+        ? 'canceled'
         : 'inactive',
     createdAt:
       row.created_at instanceof Date
@@ -96,9 +112,9 @@ function mapUserRow(row: Record<string, unknown>): StoredUserRecord {
 }
 
 export async function findUserByEmail(email: string): Promise<StoredUserRecord | null> {
-  const normalized = email.trim().toLowerCase();
-  if (await ensureNeonSchema()) {
-    const pool = getPool()!;
+  const normalized = email.trim().toLowerCase().normalize('NFC');
+  const pool = await requireNeonOrDevStore();
+  if (pool) {
     const res = await pool.query('SELECT * FROM users WHERE email = $1 LIMIT 1', [normalized]);
     if (res.rows[0]) return mapUserRow(res.rows[0]);
     return null;
@@ -107,8 +123,8 @@ export async function findUserByEmail(email: string): Promise<StoredUserRecord |
 }
 
 export async function findUserById(id: string): Promise<StoredUserRecord | null> {
-  if (await ensureNeonSchema()) {
-    const pool = getPool()!;
+  const pool = await requireNeonOrDevStore();
+  if (pool) {
     const res = await pool.query('SELECT * FROM users WHERE id = $1 LIMIT 1', [id]);
     if (res.rows[0]) return mapUserRow(res.rows[0]);
     return null;
@@ -116,16 +132,35 @@ export async function findUserById(id: string): Promise<StoredUserRecord | null>
   return serverStore.usersById.get(id) ?? null;
 }
 
+export async function findUserByStripeCustomerId(
+  stripeCustomerId: string
+): Promise<StoredUserRecord | null> {
+  const cleanId = stripeCustomerId.trim();
+  if (!cleanId) return null;
+  const pool = await requireNeonOrDevStore();
+  if (pool) {
+    const res = await pool.query('SELECT * FROM users WHERE stripe_customer_id = $1 LIMIT 1', [
+      cleanId,
+    ]);
+    if (res.rows[0]) return mapUserRow(res.rows[0]);
+    return null;
+  }
+  for (const user of serverStore.usersById.values()) {
+    if (user.stripeCustomerId === cleanId) return user;
+  }
+  return null;
+}
+
 export async function createUser(params: {
   email: string;
   name: string;
   passwordHash: string;
 }): Promise<StoredUserRecord> {
-  const normalized = params.email.trim().toLowerCase();
+  const normalized = params.email.trim().toLowerCase().normalize('NFC');
   const id = crypto.randomUUID();
 
-  if (await ensureNeonSchema()) {
-    const pool = getPool()!;
+  const pool = await requireNeonOrDevStore();
+  if (pool) {
     const res = await pool.query(
       `INSERT INTO users (id, email, name, password_hash, role, monthly_token_quota, spend_cap_usd, subscription_status)
        VALUES ($1, $2, $3, $4, 'Free', $5, $6, 'inactive')
@@ -157,13 +192,15 @@ export async function updateUserTierAndQuota(params: {
   userId: string;
   tier: UserTier;
   stripeCustomerId?: string | null;
+  subscriptionStatus?: StoredUserRecord['subscriptionStatus'];
 }): Promise<StoredUserRecord | null> {
   const quota = TIER_QUOTAS[params.tier];
   const spendCap = TIER_SPEND_CAPS_USD[params.tier];
-  const status = params.tier === 'Free' ? 'inactive' : 'active';
+  const status: StoredUserRecord['subscriptionStatus'] =
+    params.subscriptionStatus ?? (params.tier === 'Free' ? 'inactive' : 'active');
 
-  if (await ensureNeonSchema()) {
-    const pool = getPool()!;
+  const pool = await requireNeonOrDevStore();
+  if (pool) {
     const res = await pool.query(
       `UPDATE users
        SET role = $1,
@@ -192,6 +229,48 @@ export async function updateUserTierAndQuota(params: {
 }
 
 /**
+ * Updates subscription_status (and optionally downgrades tier/quota/cap to Free)
+ * without ever re-upgrading from stale checkout metadata.
+ */
+export async function updateUserSubscriptionStatus(params: {
+  userId: string;
+  status: StoredUserRecord['subscriptionStatus'];
+  downgradeToFree?: boolean;
+  stripeCustomerId?: string | null;
+}): Promise<StoredUserRecord | null> {
+  if (params.downgradeToFree) {
+    return updateUserTierAndQuota({
+      userId: params.userId,
+      tier: 'Free',
+      stripeCustomerId: params.stripeCustomerId,
+      subscriptionStatus: params.status,
+    });
+  }
+
+  const pool = await requireNeonOrDevStore();
+  if (pool) {
+    const res = await pool.query(
+      `UPDATE users
+       SET subscription_status = $1,
+           stripe_customer_id = COALESCE($2, stripe_customer_id),
+           updated_at = NOW()
+       WHERE id = $3
+       RETURNING *`,
+      [params.status, params.stripeCustomerId ?? null, params.userId]
+    );
+    return res.rows[0] ? mapUserRow(res.rows[0]) : null;
+  }
+
+  const user = serverStore.usersById.get(params.userId);
+  if (!user) return null;
+  user.subscriptionStatus = params.status;
+  if (params.stripeCustomerId) {
+    user.stripeCustomerId = params.stripeCustomerId;
+  }
+  return user;
+}
+
+/**
  * Atomically checks and reserves token quota & USD spend cap BEFORE upstream LLM invocation.
  */
 export async function reserveSpendAndQuotaAtomic(params: {
@@ -202,8 +281,8 @@ export async function reserveSpendAndQuotaAtomic(params: {
   const safeTokens = Math.max(0, Math.round(params.estimatedTokens));
   const safeCost = Number.isFinite(params.estimatedCostUsd) ? Math.max(0, params.estimatedCostUsd) : 0;
 
-  if (await ensureNeonSchema()) {
-    const pool = getPool()!;
+  const pool = await requireNeonOrDevStore();
+  if (pool) {
     const res = await pool.query(
       `UPDATE users
        SET tokens_used_this_cycle = tokens_used_this_cycle + $1,
@@ -242,6 +321,63 @@ export async function reserveSpendAndQuotaAtomic(params: {
   return { allowed: true, user };
 }
 
+/**
+ * Reconciles actual post-stream token usage and billed USD cost against the pre-call reservation.
+ * If actual cost exceeds the reservation, the positive delta is added (even if near cap, so margin
+ * loss is accurately recorded). If actual cost is lower (or 0 on upstream failure), the difference
+ * is refunded down to zero.
+ */
+export async function reconcileSpendAndQuotaAtomic(params: {
+  userId: string;
+  reservedTokens: number;
+  actualTokens: number;
+  reservedCostUsd: number;
+  actualCostUsd: number;
+}): Promise<{ deltaTokens: number; deltaCostUsd: number; user: StoredUserRecord | null }> {
+  const safeReservedTokens = Number.isFinite(params.reservedTokens)
+    ? Math.max(0, Math.round(params.reservedTokens))
+    : 0;
+  const safeActualTokens = Number.isFinite(params.actualTokens)
+    ? Math.max(0, Math.round(params.actualTokens))
+    : 0;
+  const safeReservedCost = Number.isFinite(params.reservedCostUsd)
+    ? Math.max(0, params.reservedCostUsd)
+    : 0;
+  const safeActualCost = Number.isFinite(params.actualCostUsd)
+    ? Math.max(0, params.actualCostUsd)
+    : 0;
+
+  const deltaTokens = safeActualTokens - safeReservedTokens;
+  const deltaCostUsd = Math.round((safeActualCost - safeReservedCost) * 1_000_000) / 1_000_000;
+
+  const pool = await requireNeonOrDevStore();
+  if (pool) {
+    if (deltaTokens === 0 && deltaCostUsd === 0) {
+      return { deltaTokens, deltaCostUsd, user: await findUserById(params.userId) };
+    }
+    const res = await pool.query(
+      `UPDATE users
+       SET tokens_used_this_cycle = GREATEST(0, tokens_used_this_cycle + $1),
+           spend_used_usd = GREATEST(0, spend_used_usd + $2),
+           updated_at = NOW()
+       WHERE id = $3
+       RETURNING *`,
+      [deltaTokens, deltaCostUsd, params.userId]
+    );
+    return {
+      deltaTokens,
+      deltaCostUsd,
+      user: res.rows[0] ? mapUserRow(res.rows[0]) : null,
+    };
+  }
+
+  const user = serverStore.usersById.get(params.userId);
+  if (!user) return { deltaTokens, deltaCostUsd, user: null };
+  user.tokensUsedThisCycle = Math.max(0, user.tokensUsedThisCycle + deltaTokens);
+  user.spendUsedUsd = Math.max(0, Math.round((user.spendUsedUsd + deltaCostUsd) * 1_000_000) / 1_000_000);
+  return { deltaTokens, deltaCostUsd, user };
+}
+
 export async function recordUsageLedgerEntry(params: {
   userId: string;
   workspaceId: string;
@@ -252,8 +388,8 @@ export async function recordUsageLedgerEntry(params: {
   thinkingTokens: number;
   estimatedCostUsd: number;
 }): Promise<void> {
-  if (await ensureNeonSchema()) {
-    const pool = getPool()!;
+  const pool = await requireNeonOrDevStore();
+  if (pool) {
     await pool.query(
       `INSERT INTO usage_ledger (user_id, workspace_id, model_id, routing_mode, prompt_tokens, completion_tokens, thinking_tokens, estimated_cost_usd)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
@@ -296,8 +432,8 @@ export async function claimWebhookEventId(params: {
 }): Promise<boolean> {
   const payloadHash = crypto.createHash('sha256').update(params.rawBody || '').digest('hex');
 
-  if (await ensureNeonSchema()) {
-    const pool = getPool()!;
+  const pool = await requireNeonOrDevStore();
+  if (pool) {
     const res = await pool.query(
       `INSERT INTO webhook_events (provider, event_id, event_type, payload_hash)
        VALUES ($1, $2, $3, $4)
@@ -315,14 +451,26 @@ export async function claimWebhookEventId(params: {
   return true;
 }
 
+/**
+ * Releases a previously claimed webhook event_id so provider retries can re-run if DB update threw.
+ */
+export async function releaseWebhookEventId(eventId: string): Promise<void> {
+  const pool = await requireNeonOrDevStore();
+  if (pool) {
+    await pool.query('DELETE FROM webhook_events WHERE event_id = $1', [eventId]);
+    return;
+  }
+  serverStore.processedWebhookEventIds.delete(eventId);
+}
+
 export async function recordTelemetryEvent(
   event: Omit<TelemetryEventRecord, 'id' | 'createdAt'>
 ): Promise<TelemetryEventRecord> {
   const id = crypto.randomUUID();
   const createdAt = new Date().toISOString();
 
-  if (await ensureNeonSchema()) {
-    const pool = getPool()!;
+  const pool = await requireNeonOrDevStore();
+  if (pool) {
     await pool.query(
       `INSERT INTO telemetry_events (
          id, user_id, workspace_id, model_id, provider, routing_mode,
@@ -513,8 +661,8 @@ export function computeTelemetrySummary(
 }
 
 export async function getTelemetrySummary(): Promise<TelemetrySummary> {
-  if (await ensureNeonSchema()) {
-    const pool = getPool()!;
+  const pool = await requireNeonOrDevStore();
+  if (pool) {
     const res = await pool.query(
       'SELECT * FROM telemetry_events ORDER BY created_at DESC LIMIT 100'
     );
@@ -542,6 +690,7 @@ export async function getTelemetrySummary(): Promise<TelemetrySummary> {
       }));
       return computeTelemetrySummary(mapped, false);
     }
+    return computeTelemetrySummary(SYNTHETIC_BASELINE_EVENTS, true);
   }
 
   if (serverStore.telemetryEvents.length > 0) {
@@ -560,8 +709,8 @@ export async function saveSandboxPreview(params: {
   const id = `prv_${crypto.randomBytes(5).toString('hex')}`;
   const createdAt = new Date().toISOString();
 
-  if (await ensureNeonSchema()) {
-    const pool = getPool()!;
+  const pool = await requireNeonOrDevStore();
+  if (pool) {
     await pool.query(
       `INSERT INTO sandbox_previews (id, title, files, workspace_id, created_by)
        VALUES ($1, $2, $3::jsonb, $4, $5)`,
@@ -573,6 +722,14 @@ export async function saveSandboxPreview(params: {
         params.createdBy || null,
       ]
     );
+    return {
+      id,
+      title: params.title.slice(0, 120),
+      files: params.files,
+      workspaceId: params.workspaceId,
+      createdBy: params.createdBy ?? null,
+      createdAt,
+    };
   }
 
   const record: SandboxPreviewRecord = {
@@ -591,8 +748,8 @@ export async function getSandboxPreview(id: string): Promise<SandboxPreviewRecor
   const cleanId = id.trim();
   if (!/^prv_[a-f0-9]{10}$/.test(cleanId)) return null;
 
-  if (await ensureNeonSchema()) {
-    const pool = getPool()!;
+  const pool = await requireNeonOrDevStore();
+  if (pool) {
     const res = await pool.query('SELECT * FROM sandbox_previews WHERE id = $1 LIMIT 1', [cleanId]);
     if (res.rows[0]) {
       const r = res.rows[0];
@@ -606,6 +763,7 @@ export async function getSandboxPreview(id: string): Promise<SandboxPreviewRecor
           r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
       };
     }
+    return null;
   }
 
   return serverStore.sandboxPreviews.get(cleanId) ?? null;

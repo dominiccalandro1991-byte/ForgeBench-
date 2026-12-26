@@ -169,12 +169,20 @@ export default function AppBuilderSandbox({
   const [prompt, setPrompt] = useState<string>('');
   const [consoleLogs, setConsoleLogs] = useState<ConsoleEntry[]>([]);
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
+  const [generationStatus, setGenerationStatus] = useState<{
+    mode: string;
+    model: string;
+    isFallback: boolean;
+    message: string;
+  } | null>(null);
+  const [generationError, setGenerationError] = useState<string | null>(null);
   const [previewNonce, setPreviewNonce] = useState<number>(1);
   const [isPublishing, setIsPublishing] = useState<boolean>(false);
   const [publishError, setPublishError] = useState<string | null>(null);
   const [publishedPreview, setPublishedPreview] = useState<PublishedPreviewState | null>(null);
   const [copiedShareUrl, setCopiedShareUrl] = useState<boolean>(false);
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const generateAbortRef = useRef<AbortController | null>(null);
 
   const staticIssues = useMemo(() => validateSandboxFiles(files), [files]);
 
@@ -201,26 +209,113 @@ export default function AppBuilderSandbox({
     return () => window.removeEventListener('message', handler);
   }, []);
 
-  const handleGenerate = async (promptText?: string) => {
-    const query = (promptText ?? prompt).trim();
-    if (!query || isGenerating) return;
-    setIsGenerating(true);
-
-    const nextFiles = buildPresetFiles(query);
-    const nextVersion: AppVersion = {
-      id: `ver-${Date.now()}`,
-      label: `v${versions.length + 1} · ${query.slice(0, 24)}`,
-      prompt: query,
-      createdAt: new Date().toISOString(),
-      files: nextFiles,
+  useEffect(() => {
+    return () => {
+      generateAbortRef.current?.abort();
     };
+  }, []);
 
-    setFiles(nextFiles);
-    setVersions((prev) => [nextVersion, ...prev]);
-    setPreviewNonce((n) => n + 1);
-    setPrompt('');
+  const handleGenerate = async (promptText?: string, useLocalPreset = false) => {
+    const query = (promptText ?? prompt).trim();
+    if (!query) return;
+
+    if (useLocalPreset) {
+      const nextFiles = buildPresetFiles(query);
+      const nextVersion: AppVersion = {
+        id: `ver-${Date.now()}`,
+        label: `v${versions.length + 1} · ${query.slice(0, 24)}`,
+        prompt: query,
+        createdAt: new Date().toISOString(),
+        files: nextFiles,
+      };
+      setFiles(nextFiles);
+      setVersions((prev) => [nextVersion, ...prev]);
+      setPreviewNonce((n) => n + 1);
+      setGenerationError(null);
+      setGenerationStatus({
+        mode: 'local-preset',
+        model: 'built-in-template',
+        isFallback: true,
+        message: 'Loaded built-in demo preset template.',
+      });
+      setPublishError(null);
+      return;
+    }
+
+    if (isGenerating) {
+      generateAbortRef.current?.abort();
+      setIsGenerating(false);
+      return;
+    }
+
+    generateAbortRef.current?.abort();
+    const controller = new AbortController();
+    generateAbortRef.current = controller;
+
+    setIsGenerating(true);
+    setGenerationError(null);
     setPublishError(null);
-    setIsGenerating(false);
+
+    try {
+      const res = await fetch('/api/generate-app', {
+        method: 'POST',
+        signal: controller.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
+        },
+        body: JSON.stringify({
+          prompt: query,
+          workspaceId,
+          currentFiles: files,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        message?: string;
+        notice?: string;
+        summary?: string;
+        mode?: string;
+        model?: string;
+        isFallback?: boolean;
+        files?: AppFile[];
+      };
+
+      if (!res.ok || !Array.isArray(data.files) || data.files.length === 0) {
+        setGenerationError(data.message || data.error || `Generation failed (HTTP ${res.status}).`);
+        return;
+      }
+
+      const nextVersion: AppVersion = {
+        id: `ver-${Date.now()}`,
+        label: `v${versions.length + 1} · ${query.slice(0, 24)}`,
+        prompt: query,
+        createdAt: new Date().toISOString(),
+        files: data.files,
+      };
+
+      setFiles(data.files);
+      setVersions((prev) => [nextVersion, ...prev]);
+      setPreviewNonce((n) => n + 1);
+      setPrompt('');
+      setGenerationStatus({
+        mode: data.mode || 'unknown',
+        model: data.model || 'unknown',
+        isFallback: Boolean(data.isFallback),
+        message:
+          data.notice ||
+          data.summary ||
+          `Generated via ${data.model || 'live LLM'}.`,
+      });
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') return;
+      setGenerationError(err instanceof Error ? err.message : 'Network error calling /api/generate-app.');
+    } finally {
+      if (generateAbortRef.current === controller) {
+        generateAbortRef.current = null;
+      }
+      setIsGenerating(false);
+    }
   };
 
   const handleRollback = (version: AppVersion) => {
@@ -312,14 +407,14 @@ export default function AppBuilderSandbox({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => handleGenerate('Build a live Markdown Scratchpad editor')}
+            onClick={() => handleGenerate('Build a live Markdown Scratchpad editor', true)}
             className="min-h-[44px] sm:min-h-[34px] rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs hover:bg-slate-100 dark:hover:bg-slate-800"
           >
             Template: Markdown Pad
           </button>
           <button
             type="button"
-            onClick={() => handleGenerate('Build an Open-Weight Endpoint Latency Monitor')}
+            onClick={() => handleGenerate('Build an Open-Weight Endpoint Latency Monitor', true)}
             className="min-h-[44px] sm:min-h-[34px] rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs hover:bg-slate-100 dark:hover:bg-slate-800"
           >
             Template: Latency Probe
@@ -386,6 +481,36 @@ export default function AppBuilderSandbox({
           </button>
         </div>
       </div>
+
+      {/* Generation Mode / Fallback / Error Banners */}
+      {generationError && (
+        <div
+          role="alert"
+          className="mx-3 sm:mx-4 mt-3 rounded-md border border-rose-500/40 bg-rose-50 dark:bg-rose-950/40 px-4 py-2 text-xs text-rose-700 dark:text-rose-200"
+        >
+          {generationError}
+        </div>
+      )}
+
+      {generationStatus && (
+        <div
+          data-testid="generation-mode-banner"
+          className={`mx-3 sm:mx-4 mt-3 rounded-md border px-4 py-2 text-xs flex flex-wrap items-center justify-between gap-2 ${
+            generationStatus.isFallback
+              ? 'border-amber-500/40 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200'
+              : 'border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200'
+          }`}
+        >
+          <span className="font-medium">
+            {generationStatus.isFallback && !generationStatus.message.startsWith('Demo Preset Fallback')
+              ? `Demo Preset Fallback: ${generationStatus.message}`
+              : !generationStatus.isFallback
+              ? `Live LLM (${generationStatus.model}): ${generationStatus.message}`
+              : generationStatus.message}
+          </span>
+          <span className="font-mono text-[11px] opacity-80">{generationStatus.mode}</span>
+        </div>
+      )}
 
       {/* Shareable Preview Link Banner */}
       {publishError && (
@@ -483,11 +608,13 @@ export default function AppBuilderSandbox({
             />
             <button
               type="submit"
-              disabled={!prompt.trim() || isGenerating}
-              className="min-h-[44px] sm:min-h-[36px] inline-flex items-center gap-1.5 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-3.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0"
+              disabled={!prompt.trim() && !isGenerating}
+              className={`min-h-[44px] sm:min-h-[36px] inline-flex items-center gap-1.5 rounded-md disabled:opacity-50 text-white px-3.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                isGenerating ? 'bg-rose-600 hover:bg-rose-700' : 'bg-indigo-600 hover:bg-indigo-700'
+              }`}
             >
               <Wand2 className="w-3.5 h-3.5" />
-              <span>Generate</span>
+              <span>{isGenerating ? 'Cancel' : 'Generate'}</span>
             </button>
           </form>
 
@@ -549,7 +676,7 @@ export default function AppBuilderSandbox({
               <button
                 type="button"
                 onClick={() => setConsoleLogs([])}
-                className="hover:text-white px-2 py-1"
+                className="min-h-[44px] min-w-[44px] sm:min-h-[28px] sm:min-w-0 inline-flex items-center justify-center hover:text-white px-2 py-1"
               >
                 Clear
               </button>

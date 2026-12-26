@@ -13,7 +13,12 @@ if (!globalForAuth.__forgeBenchSessionKey) {
 }
 
 function getSigningKey(): string {
-  return process.env.SESSION_SECRET || globalForAuth.__forgeBenchSessionKey!;
+  const configured = process.env.SESSION_SECRET?.trim();
+  if (configured) return configured;
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('SESSION_SECRET is required in production and cannot be empty.');
+  }
+  return globalForAuth.__forgeBenchSessionKey!;
 }
 
 export function hashPassword(password: string): string {

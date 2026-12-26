@@ -593,7 +593,7 @@ export default function LearningLab() {
                 <button
                   type="button"
                   onClick={() => setMode('rule')}
-                  className={`px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                  className={`min-h-[44px] sm:min-h-[34px] px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
                     mode === 'rule'
                       ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
                       : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -604,7 +604,7 @@ export default function LearningLab() {
                 <button
                   type="button"
                   onClick={() => setMode('llm')}
-                  className={`px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                  className={`min-h-[44px] sm:min-h-[34px] px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
                     mode === 'llm'
                       ? 'bg-indigo-600 text-white shadow-xs'
                       : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -629,7 +629,7 @@ export default function LearningLab() {
               <button
                 type="button"
                 onClick={handleReset}
-                className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                className="min-h-[44px] sm:min-h-[34px] inline-flex items-center gap-1.5 rounded-md border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
                 <span>Clear Lab</span>
@@ -647,7 +647,7 @@ export default function LearningLab() {
                 type="button"
                 onClick={() => setFallbackNotice(null)}
                 aria-label="Dismiss fallback notice"
-                className="p-1 rounded hover:bg-amber-200/50 dark:hover:bg-amber-900/50 shrink-0"
+                className="min-w-[44px] min-h-[44px] sm:min-w-[28px] sm:min-h-[28px] inline-flex items-center justify-center p-1 rounded hover:bg-amber-200/50 dark:hover:bg-amber-900/50 shrink-0"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
@@ -681,7 +681,7 @@ export default function LearningLab() {
                       setTemperature(Number.isFinite(val) ? Math.max(0, Math.min(1, val)) : 0.2);
                     }}
                     disabled={mode === 'rule'}
-                    className="w-full min-w-0 accent-indigo-600 disabled:opacity-40"
+                    className="w-full min-w-0 min-h-[44px] sm:min-h-[24px] accent-indigo-600 disabled:opacity-40 cursor-pointer"
                   />
                   <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
                     <span className="text-emerald-600 dark:text-emerald-400">
@@ -699,7 +699,7 @@ export default function LearningLab() {
                     <button
                       type="button"
                       onClick={() => setGroundingMode('strict-grounded')}
-                      className={`px-2 py-1 rounded text-xs font-medium ${
+                      className={`min-h-[44px] sm:min-h-[28px] px-2.5 py-1 rounded text-xs font-medium ${
                         groundingMode === 'strict-grounded'
                           ? 'bg-emerald-600 text-white'
                           : 'border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
@@ -710,7 +710,7 @@ export default function LearningLab() {
                     <button
                       type="button"
                       onClick={() => setGroundingMode('creative')}
-                      className={`px-2 py-1 rounded text-xs font-medium ${
+                      className={`min-h-[44px] sm:min-h-[28px] px-2.5 py-1 rounded text-xs font-medium ${
                         groundingMode === 'creative'
                           ? 'bg-amber-600 text-white'
                           : 'border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
@@ -723,7 +723,7 @@ export default function LearningLab() {
                   <button
                     type="button"
                     onClick={() => handleSend('Who won the 2029 Lunar Marathon on Mars?')}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-50 dark:bg-amber-950/30 px-2.5 py-1.5 text-xs font-medium text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-950/60 transition-colors whitespace-nowrap"
+                    className="min-h-[44px] sm:min-h-[32px] inline-flex items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-50 dark:bg-amber-950/30 px-2.5 py-1.5 text-xs font-medium text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-950/60 transition-colors whitespace-nowrap"
                   >
                     <Play className="w-3 h-3" />
                     <span>Run Unknown-Fact Trap</span>
@@ -767,14 +767,14 @@ export default function LearningLab() {
                   <button
                     type="button"
                     onClick={() => handleSend('How do tokens work?')}
-                    className="text-xs rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
+                    className="min-h-[44px] sm:min-h-[32px] text-xs rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
                   >
                     Ask about Tokens
                   </button>
                   <button
                     type="button"
                     onClick={() => handleSend('Why does context rot happen?')}
-                    className="text-xs rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
+                    className="min-h-[44px] sm:min-h-[32px] text-xs rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
                   >
                     Ask about Context Rot
                   </button>
@@ -894,7 +894,7 @@ export default function LearningLab() {
                   <button
                     type="button"
                     onClick={handleCopyJson}
-                    className="inline-flex items-center gap-1.5 rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+                    className="min-h-[44px] sm:min-h-[32px] inline-flex items-center gap-1.5 rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
                   >
                     {copiedJson ? (
                       <Check className="w-3.5 h-3.5 text-emerald-500" />
@@ -922,7 +922,7 @@ export default function LearningLab() {
                 <button
                   type="button"
                   onClick={() => setCodeTab('rule')}
-                  className={`px-3 py-1 text-xs font-mono rounded ${
+                  className={`min-h-[44px] sm:min-h-[30px] px-3 py-1 text-xs font-mono rounded ${
                     codeTab === 'rule'
                       ? 'bg-indigo-600 text-white'
                       : 'text-slate-600 dark:text-slate-400'
@@ -933,7 +933,7 @@ export default function LearningLab() {
                 <button
                   type="button"
                   onClick={() => setCodeTab('llm')}
-                  className={`px-3 py-1 text-xs font-mono rounded ${
+                  className={`min-h-[44px] sm:min-h-[30px] px-3 py-1 text-xs font-mono rounded ${
                     codeTab === 'llm'
                       ? 'bg-indigo-600 text-white'
                       : 'text-slate-600 dark:text-slate-400'

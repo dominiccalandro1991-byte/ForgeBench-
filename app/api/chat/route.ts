@@ -2,13 +2,19 @@ import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import {
+  reconcileSpendAndQuotaAtomic,
   recordTelemetryEvent,
   recordUsageLedgerEntry,
   reserveSpendAndQuotaAtomic,
 } from '@/lib/db';
 import { getModelById } from '@/lib/models';
 import { verifyGroundingConfidence } from '@/lib/rag';
-import { buildCfAigMetadata, routeModel } from '@/lib/router';
+import {
+  buildCfAigMetadata,
+  calculateActualRunCostUsd,
+  estimateThinkingAndCost,
+  routeModel,
+} from '@/lib/router';
 import { getAuthenticatedUserFromRequest, verifySameOriginRequest } from '@/lib/server-auth';
 import { estimateTokens } from '@/lib/tokenizer';
 import { CitationSource, GroundingMode, RoutingMode, UserTier } from '@/lib/types';
@@ -41,7 +47,18 @@ const chatRequestSchema = z.object({
   citations: z.array(z.any()).optional(),
 });
 
-// Per-IP anonymous guest rate/spend limiter so unauthenticated callers cannot drain upstream API credits
+// Stage-1 NOTE: globalThis.__forgeBenchGuestUsage is PER-ISOLATE ONLY (not shared across edge isolates).
+// Stage-2 Cloudflare deployment MUST swap in a distributed adapter (Rate Limiting binding, KV, or Durable Object).
+export interface GuestRateLimitResult {
+  allowed: boolean;
+  retryAfterSec?: number;
+  store: 'memory-isolate' | 'cloudflare-binding';
+}
+
+export interface GuestRateLimiter {
+  check(ip: string): Promise<GuestRateLimitResult>;
+}
+
 const globalForGuest = globalThis as unknown as {
   __forgeBenchGuestUsage?: Map<string, { requests: number; windowStart: number }>;
 };
@@ -50,21 +67,38 @@ if (!globalForGuest.__forgeBenchGuestUsage) {
 }
 const GUEST_WINDOW_MS = 3600_000;
 const GUEST_MAX_REQUESTS_PER_HOUR = 40;
+const MAX_GUEST_MAP_ENTRIES = 10_000;
 
-function checkGuestRateCap(ip: string): boolean {
-  const now = Date.now();
-  const map = globalForGuest.__forgeBenchGuestUsage!;
-  const existing = map.get(ip);
-  if (!existing || now - existing.windowStart > GUEST_WINDOW_MS) {
-    map.set(ip, { requests: 1, windowStart: now });
-    return true;
-  }
-  if (existing.requests >= GUEST_MAX_REQUESTS_PER_HOUR) {
-    return false;
-  }
-  existing.requests += 1;
-  return true;
-}
+const inMemoryIsolateGuestLimiter: GuestRateLimiter = {
+  async check(ip: string): Promise<GuestRateLimitResult> {
+    const now = Date.now();
+    const map = globalForGuest.__forgeBenchGuestUsage!;
+
+    if (map.size >= MAX_GUEST_MAP_ENTRIES) {
+      for (const [key, entry] of map.entries()) {
+        if (now - entry.windowStart > GUEST_WINDOW_MS) {
+          map.delete(key);
+        }
+      }
+      if (map.size >= MAX_GUEST_MAP_ENTRIES) {
+        const oldestKey = map.keys().next().value;
+        if (typeof oldestKey === 'string') map.delete(oldestKey);
+      }
+    }
+
+    const existing = map.get(ip);
+    if (!existing || now - existing.windowStart > GUEST_WINDOW_MS) {
+      map.set(ip, { requests: 1, windowStart: now });
+      return { allowed: true, store: 'memory-isolate' };
+    }
+    if (existing.requests >= GUEST_MAX_REQUESTS_PER_HOUR) {
+      const retryAfterSec = Math.max(1, Math.ceil((GUEST_WINDOW_MS - (now - existing.windowStart)) / 1000));
+      return { allowed: false, retryAfterSec, store: 'memory-isolate' };
+    }
+    existing.requests += 1;
+    return { allowed: true, store: 'memory-isolate' };
+  },
+};
 
 function buildSimulatedResponse(params: {
   userPrompt: string;
@@ -173,7 +207,7 @@ export async function POST(req: NextRequest) {
   const user = await getAuthenticatedUserFromRequest(req);
   const serverTier: UserTier = user ? user.role : 'Free';
   const serverFreeTierOnly = serverTier === 'Free';
-  const serverSpendCapUsd = user ? user.spendCapUsd : 0.25;
+  const serverSpendCapUsd = user ? user.spendCapUsd : 0.10;
 
   const historyWithoutSystem = sanitizedMessages.filter((m) => m.role !== 'system');
   const excludedModels = body.excludeModelIds || [];
@@ -190,17 +224,42 @@ export async function POST(req: NextRequest) {
   });
 
   const requestedModelId = body.model?.trim();
-  const requestedModelMeta = requestedModelId ? getModelById(requestedModelId) : undefined;
+  const isAutoModel = !requestedModelId || body.autoRoute || requestedModelId === 'auto';
+  const requestedModelMeta = isAutoModel ? undefined : getModelById(requestedModelId!);
+
+  // Strict allowlist: reject any unregistered model ID immediately
+  if (!isAutoModel && !requestedModelMeta) {
+    return NextResponse.json(
+      {
+        error: 'MODEL_NOT_ALLOWED',
+        message: `Model "${requestedModelId}" is not in the approved ForgeBench model catalog.`,
+      },
+      { status: 400 }
+    );
+  }
 
   // Enforce server-side tier gating: Free users cannot escalate to paid-only frontier models
-  const canUseRequestedModel =
-    Boolean(requestedModelId) &&
-    !body.autoRoute &&
-    requestedModelId !== 'auto' &&
-    (!serverFreeTierOnly || !requestedModelMeta || requestedModelMeta.isFree);
+  if (!isAutoModel && requestedModelMeta && serverFreeTierOnly && !requestedModelMeta.isFree) {
+    return NextResponse.json(
+      {
+        error: 'TIER_UPGRADE_REQUIRED',
+        message: `Model "${requestedModelMeta.name}" requires a Pro or Builder plan.`,
+      },
+      { status: 403 }
+    );
+  }
 
-  const model = canUseRequestedModel ? requestedModelId! : routerDecision.selectedModel.id;
+  const model = !isAutoModel && requestedModelMeta ? requestedModelMeta.id : routerDecision.selectedModel.id;
   const activeModelMeta = getModelById(model) || routerDecision.selectedModel;
+
+  const activeCostEstimate = estimateThinkingAndCost({
+    model: activeModelMeta,
+    prompt: lastUserMsg,
+    history: historyWithoutSystem,
+    complexityScore: routerDecision.complexityScore,
+    routingMode,
+    estimatedOutputTokens: body.max_tokens,
+  });
 
   const { metadata: cfMetadata, headerValue: cfMetadataHeader } = buildCfAigMetadata({
     tenantId: user ? `tenant-${user.id.slice(0, 8)}` : 'public-sandbox',
@@ -216,26 +275,56 @@ export async function POST(req: NextRequest) {
 
   // Observe Mode dry-run returns routing plan & cost estimate without invoking LLMs or deducting spend
   if (body.observeOnly) {
-    return NextResponse.json({
-      observeOnly: true,
-      model,
-      routerDecision,
-      cfAigMetadata: cfMetadata,
-    });
+    return NextResponse.json(
+      {
+        observeOnly: true,
+        model,
+        routerDecision: {
+          ...routerDecision,
+          selectedModel: activeModelMeta,
+          costEstimate: activeCostEstimate,
+        },
+        cfAigMetadata: cfMetadata,
+      },
+      {
+        headers: {
+          'X-Estimated-Cost-Usd': activeCostEstimate.runCostUsd.toFixed(6),
+        },
+      }
+    );
   }
 
   const temperature = body.temperature ?? 0.2;
   const maxTokens = Math.round(body.max_tokens ?? 1200);
   const groundingMode: GroundingMode = body.groundingMode ?? 'strict-grounded';
   const promptTokens = sanitizedMessages.reduce((acc, m) => acc + estimateTokens(m.content), 0);
-  const estimatedRunCostUsd = routerDecision.costEstimate.runCostUsd;
+  const estimatedRunCostUsd = activeCostEstimate.runCostUsd;
 
-  // Enforce server-side spend cap & quota BEFORE calling GEMINI_API_KEY or OPENROUTER_API_KEY
-  if (user) {
+  const byokKey = req.headers.get('x-byok-openrouter-key')?.trim() || '';
+  const hasByokKey = byokKey.length > 0;
+  const reservedTokens = promptTokens + 150;
+  const reservedCostUsd = estimatedRunCostUsd;
+  let didReserve = false;
+
+  const releaseReservation = async () => {
+    if (!didReserve || !user) return;
+    didReserve = false;
+    await reconcileSpendAndQuotaAtomic({
+      userId: user.id,
+      reservedTokens,
+      actualTokens: 0,
+      reservedCostUsd,
+      actualCostUsd: 0,
+    }).catch(() => undefined);
+  };
+
+  // Enforce server-side spend cap & quota BEFORE calling GEMINI_API_KEY or OPENROUTER_API_KEY.
+  // Skip the server USD spend-cap gate when the caller supplies their own BYOK key.
+  if (user && !hasByokKey) {
     const reservation = await reserveSpendAndQuotaAtomic({
       userId: user.id,
-      estimatedTokens: promptTokens + 150,
-      estimatedCostUsd: estimatedRunCostUsd,
+      estimatedTokens: reservedTokens,
+      estimatedCostUsd: reservedCostUsd,
     });
     if (!reservation.allowed) {
       return NextResponse.json(
@@ -243,30 +332,38 @@ export async function POST(req: NextRequest) {
           error: reservation.reason || 'SPEND_CAP_EXCEEDED',
           message:
             reservation.reason === 'SPEND_CAP_EXCEEDED'
-              ? `Monthly spend cap ($${user.spendCapUsd.toFixed(2)}) reached for ${user.role} tier. Upgrade in Access & Billing.`
-              : `Monthly token quota (${user.monthlyTokenQuota.toLocaleString()} tok) reached for ${user.role} tier. Upgrade in Access & Billing.`,
+              ? `Monthly spend cap ($${user.spendCapUsd.toFixed(2)}) reached for ${user.role} tier. Switch to a :free OpenRouter model or add your own BYOK key in Access & Billing.`
+              : `Monthly token quota (${user.monthlyTokenQuota.toLocaleString()} tok) reached for ${user.role} tier. Switch to a :free OpenRouter model or add your own BYOK key in Access & Billing.`,
         },
         { status: 402 }
       );
     }
-  } else {
+    didReserve = true;
+  } else if (!hasByokKey) {
     const ip =
       req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
       req.headers.get('x-real-ip') ||
       'local-guest';
-    if (!checkGuestRateCap(ip)) {
+    const limitResult = await inMemoryIsolateGuestLimiter.check(ip);
+    if (!limitResult.allowed) {
       return NextResponse.json(
         {
           error: 'SPEND_CAP_EXCEEDED',
-          message: 'Guest hourly request cap reached. Sign in or upgrade in Access & Billing to continue.',
+          message: 'Guest hourly request cap reached. Switch to a :free model with your own BYOK key or sign in under Access & Billing to continue.',
         },
-        { status: 402 }
+        {
+          status: 402,
+          headers: limitResult.retryAfterSec
+            ? { 'Retry-After': String(limitResult.retryAfterSec) }
+            : undefined,
+        }
       );
     }
   }
 
   // Deterministic 429 cascade test path
   if (body.simulateRateLimit) {
+    await releaseReservation();
     const nextDecision = routeModel(lastUserMsg, historyWithoutSystem, {
       routingMode,
       deepResearch: Boolean(body.deepResearch),
@@ -302,8 +399,8 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const byokKey = req.headers.get('x-byok-openrouter-key')?.trim() || '';
-  const openRouterKey = process.env.OPENROUTER_API_KEY?.trim() || byokKey;
+  // Prioritize caller-supplied BYOK key ahead of server OPENROUTER_API_KEY
+  const openRouterKey = byokKey || process.env.OPENROUTER_API_KEY?.trim() || '';
   const geminiKey = process.env.GEMINI_API_KEY?.trim() || '';
 
   // 1. Gemini Server-Side SDK Path (when routed model uses Gemini engine and GEMINI_API_KEY is present)
@@ -352,12 +449,37 @@ export async function POST(req: NextRequest) {
 
       const encoder = new TextEncoder();
       let assembledLength = 0;
+      let actualPromptTokens = promptTokens;
+      let actualCompletionTokens = 0;
+      let actualThinkingTokens = 0;
+      let sawUsageMetadata = false;
 
       const sseStream = new ReadableStream({
         async start(controller) {
           try {
             for await (const chunk of streamResult) {
               if (req.signal.aborted) break;
+              const usage = (
+                chunk as {
+                  usageMetadata?: {
+                    promptTokenCount?: number;
+                    candidatesTokenCount?: number;
+                    thoughtsTokenCount?: number;
+                  };
+                }
+              ).usageMetadata;
+              if (usage) {
+                sawUsageMetadata = true;
+                if (typeof usage.promptTokenCount === 'number' && Number.isFinite(usage.promptTokenCount)) {
+                  actualPromptTokens = Math.max(0, Math.round(usage.promptTokenCount));
+                }
+                if (typeof usage.candidatesTokenCount === 'number' && Number.isFinite(usage.candidatesTokenCount)) {
+                  actualCompletionTokens = Math.max(0, Math.round(usage.candidatesTokenCount));
+                }
+                if (typeof usage.thoughtsTokenCount === 'number' && Number.isFinite(usage.thoughtsTokenCount)) {
+                  actualThinkingTokens = Math.max(0, Math.round(usage.thoughtsTokenCount));
+                }
+              }
               const text = chunk.text || '';
               if (text) {
                 assembledLength += text.length;
@@ -369,11 +491,37 @@ export async function POST(req: NextRequest) {
             }
             controller.enqueue(encoder.encode('data: [DONE]\n\n'));
             controller.close();
-
+          } catch {
+            try {
+              controller.close();
+            } catch {
+              // ignore
+            }
+          } finally {
             const latencyMs = Math.max(40, Date.now() - startMs);
-            const completionTokens = Math.max(24, Math.ceil(assembledLength / 3.7));
-            const thinkingTokens = routerDecision.costEstimate.thinkingTokens;
-            const tokensPerSec = Math.round(((completionTokens / latencyMs) * 1000) * 10) / 10;
+            if (!sawUsageMetadata) {
+              actualCompletionTokens = assembledLength > 0 ? Math.max(1, Math.ceil(assembledLength / 3.7)) : 0;
+              actualThinkingTokens = assembledLength > 0 ? activeCostEstimate.thinkingTokens : 0;
+            }
+            const actualCostUsd = calculateActualRunCostUsd({
+              model: activeModelMeta,
+              promptTokens: actualPromptTokens,
+              completionTokens: actualCompletionTokens,
+              thinkingTokens: actualThinkingTokens,
+            });
+            const actualTotalTokens = actualPromptTokens + actualCompletionTokens + actualThinkingTokens;
+            const tokensPerSec = Math.round(((actualCompletionTokens / latencyMs) * 1000) * 10) / 10;
+
+            if (didReserve && user) {
+              didReserve = false;
+              await reconcileSpendAndQuotaAtomic({
+                userId: user.id,
+                reservedTokens,
+                actualTokens: actualTotalTokens,
+                reservedCostUsd,
+                actualCostUsd,
+              }).catch(() => undefined);
+            }
 
             await recordTelemetryEvent({
               userId: user?.id,
@@ -383,34 +531,25 @@ export async function POST(req: NextRequest) {
               routingMode,
               latencyMs,
               tokensPerSec,
-              promptTokens,
-              completionTokens,
-              thinkingTokens,
-              costUsd: estimatedRunCostUsd,
-              frontierBaselineUsd: routerDecision.costEstimate.frontierBaselineRunCostUsd,
-              savedUsd: Math.max(
-                0,
-                routerDecision.costEstimate.frontierBaselineRunCostUsd - estimatedRunCostUsd
-              ),
+              promptTokens: actualPromptTokens,
+              completionTokens: actualCompletionTokens,
+              thinkingTokens: actualThinkingTokens,
+              costUsd: actualCostUsd,
+              frontierBaselineUsd: activeCostEstimate.frontierBaselineRunCostUsd,
+              savedUsd: Math.max(0, activeCostEstimate.frontierBaselineRunCostUsd - actualCostUsd),
               statusCode: 200,
-            });
-            if (user) {
+            }).catch(() => undefined);
+            if (user && !hasByokKey) {
               await recordUsageLedgerEntry({
                 userId: user.id,
                 workspaceId: body.workspaceId || 'default',
                 modelId: geminiModelName,
                 routingMode,
-                promptTokens,
-                completionTokens,
-                thinkingTokens,
-                estimatedCostUsd: estimatedRunCostUsd,
-              });
-            }
-          } catch {
-            try {
-              controller.close();
-            } catch {
-              // ignore
+                promptTokens: actualPromptTokens,
+                completionTokens: actualCompletionTokens,
+                thinkingTokens: actualThinkingTokens,
+                estimatedCostUsd: actualCostUsd,
+              }).catch(() => undefined);
             }
           }
         },
@@ -424,15 +563,18 @@ export async function POST(req: NextRequest) {
           'X-Routed-Model': geminiModelName,
           'X-Routing-Mode': routingMode,
           'X-Complexity-Score': String(routerDecision.complexityScore),
+          'X-Estimated-Cost-Usd': estimatedRunCostUsd.toFixed(6),
           'X-CF-AIG-Metadata': cfMetadataHeader,
         },
       });
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') {
+        await releaseReservation();
         return new Response(null, { status: 499 });
       }
-      // Fall through to OpenRouter if configured, otherwise return clean upstream error
+      // Fall through to OpenRouter if configured, otherwise release reservation and return clean upstream error
       if (!openRouterKey) {
+        await releaseReservation();
         return NextResponse.json(
           {
             error: 'GEMINI_UPSTREAM_ERROR',
@@ -468,10 +610,12 @@ export async function POST(req: NextRequest) {
           temperature,
           max_tokens: maxTokens,
           stream: true,
+          stream_options: { include_usage: true },
         }),
       });
 
       if (upstream.status === 429) {
+        await releaseReservation();
         const nextDecision = routeModel(lastUserMsg, historyWithoutSystem, {
           routingMode,
           deepResearch: Boolean(body.deepResearch),
@@ -508,6 +652,7 @@ export async function POST(req: NextRequest) {
       }
 
       if (!upstream.ok || !upstream.body) {
+        await releaseReservation();
         const errText = await upstream.text().catch(() => 'Upstream error');
         return NextResponse.json(
           {
@@ -518,52 +663,150 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const latencyMs = Math.max(80, Date.now() - startMs);
-      await recordTelemetryEvent({
-        userId: user?.id,
-        workspaceId: body.workspaceId || 'default',
-        modelId: openRouterModelId,
-        provider: 'openrouter',
-        routingMode,
-        latencyMs,
-        tokensPerSec: 94.0,
-        promptTokens,
-        completionTokens: 180,
-        thinkingTokens: routerDecision.costEstimate.thinkingTokens,
-        costUsd: estimatedRunCostUsd,
-        frontierBaselineUsd: routerDecision.costEstimate.frontierBaselineRunCostUsd,
-        savedUsd: Math.max(
-          0,
-          routerDecision.costEstimate.frontierBaselineRunCostUsd - estimatedRunCostUsd
-        ),
-        statusCode: 200,
-      });
+      const billedModelMeta = getModelById(openRouterModelId) || activeModelMeta;
+      const decoder = new TextDecoder('utf-8');
+      let lineBuffer = '';
+      let deltaChars = 0;
+      let sawUsage = false;
+      let actualPromptTokens = promptTokens;
+      let actualCompletionTokens = 0;
+      let actualThinkingTokens = 0;
+      let finalized = false;
 
-      if (user) {
-        await recordUsageLedgerEntry({
-          userId: user.id,
+      const parseSseLine = (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) return;
+        const payloadText = trimmed.slice(5).trim();
+        if (!payloadText || payloadText === '[DONE]') return;
+        try {
+          const parsedChunk = JSON.parse(payloadText) as {
+            choices?: Array<{ delta?: { content?: string; reasoning?: string } }>;
+            usage?: {
+              prompt_tokens?: number;
+              completion_tokens?: number;
+              completion_tokens_details?: { reasoning_tokens?: number };
+            };
+          };
+          const delta = parsedChunk.choices?.[0]?.delta;
+          if (typeof delta?.content === 'string') deltaChars += delta.content.length;
+          if (parsedChunk.usage) {
+            sawUsage = true;
+            if (typeof parsedChunk.usage.prompt_tokens === 'number' && Number.isFinite(parsedChunk.usage.prompt_tokens)) {
+              actualPromptTokens = Math.max(0, Math.round(parsedChunk.usage.prompt_tokens));
+            }
+            if (
+              typeof parsedChunk.usage.completion_tokens === 'number' &&
+              Number.isFinite(parsedChunk.usage.completion_tokens)
+            ) {
+              actualCompletionTokens = Math.max(0, Math.round(parsedChunk.usage.completion_tokens));
+            }
+            const rTok = parsedChunk.usage.completion_tokens_details?.reasoning_tokens;
+            if (typeof rTok === 'number' && Number.isFinite(rTok)) {
+              actualThinkingTokens = Math.max(0, Math.round(rTok));
+            }
+          }
+        } catch {
+          // Ignore malformed/partial SSE JSON lines
+        }
+      };
+
+      const finalizeOpenRouterUsage = async () => {
+        if (finalized) return;
+        finalized = true;
+        if (lineBuffer.trim()) {
+          parseSseLine(lineBuffer);
+          lineBuffer = '';
+        }
+        const latencyMs = Math.max(40, Date.now() - startMs);
+        if (!sawUsage) {
+          actualCompletionTokens = deltaChars > 0 ? Math.max(1, Math.ceil(deltaChars / 3.7)) : 0;
+          actualThinkingTokens = deltaChars > 0 ? activeCostEstimate.thinkingTokens : 0;
+        }
+        const actualCostUsd = hasByokKey
+          ? 0
+          : calculateActualRunCostUsd({
+              model: billedModelMeta,
+              promptTokens: actualPromptTokens,
+              completionTokens: actualCompletionTokens,
+              thinkingTokens: actualThinkingTokens,
+            });
+        const actualTotalTokens = actualPromptTokens + actualCompletionTokens + actualThinkingTokens;
+        const tokensPerSec = Math.round(((actualCompletionTokens / latencyMs) * 1000) * 10) / 10;
+
+        if (didReserve && user) {
+          didReserve = false;
+          await reconcileSpendAndQuotaAtomic({
+            userId: user.id,
+            reservedTokens,
+            actualTokens: actualTotalTokens,
+            reservedCostUsd,
+            actualCostUsd,
+          }).catch(() => undefined);
+        }
+
+        await recordTelemetryEvent({
+          userId: user?.id,
           workspaceId: body.workspaceId || 'default',
           modelId: openRouterModelId,
+          provider: 'openrouter',
           routingMode,
-          promptTokens,
-          completionTokens: 180,
-          thinkingTokens: routerDecision.costEstimate.thinkingTokens,
-          estimatedCostUsd: estimatedRunCostUsd,
-        });
-      }
+          latencyMs,
+          tokensPerSec,
+          promptTokens: actualPromptTokens,
+          completionTokens: actualCompletionTokens,
+          thinkingTokens: actualThinkingTokens,
+          costUsd: actualCostUsd,
+          frontierBaselineUsd: activeCostEstimate.frontierBaselineRunCostUsd,
+          savedUsd: Math.max(0, activeCostEstimate.frontierBaselineRunCostUsd - actualCostUsd),
+          statusCode: 200,
+        }).catch(() => undefined);
 
-      return new Response(upstream.body, {
+        if (user && !hasByokKey) {
+          await recordUsageLedgerEntry({
+            userId: user.id,
+            workspaceId: body.workspaceId || 'default',
+            modelId: openRouterModelId,
+            routingMode,
+            promptTokens: actualPromptTokens,
+            completionTokens: actualCompletionTokens,
+            thinkingTokens: actualThinkingTokens,
+            estimatedCostUsd: actualCostUsd,
+          }).catch(() => undefined);
+        }
+      };
+
+      const usageTransform = new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          lineBuffer += decoder.decode(chunk, { stream: true });
+          const lines = lineBuffer.split(/\r?\n/);
+          lineBuffer = lines.pop() ?? '';
+          for (const line of lines) {
+            parseSseLine(line);
+          }
+          controller.enqueue(chunk);
+        },
+        async flush() {
+          lineBuffer += decoder.decode();
+          await finalizeOpenRouterUsage();
+        },
+      });
+
+      const meteredBody = upstream.body.pipeThrough(usageTransform);
+
+      return new Response(meteredBody, {
         headers: {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
-          'X-Gateway-Mode': byokKey ? 'byok-session' : 'server-proxy',
+          'X-Gateway-Mode': hasByokKey ? 'byok-session' : 'server-proxy',
           'X-Routed-Model': openRouterModelId,
           'X-Routing-Mode': routingMode,
           'X-Complexity-Score': String(routerDecision.complexityScore),
+          'X-Estimated-Cost-Usd': (hasByokKey ? 0 : estimatedRunCostUsd).toFixed(6),
           'X-CF-AIG-Metadata': cfMetadataHeader,
         },
       });
     } catch (err) {
+      await releaseReservation();
       if (err instanceof Error && err.name === 'AbortError') {
         return new Response(null, { status: 499 });
       }
@@ -605,17 +848,17 @@ export async function POST(req: NextRequest) {
     tokensPerSec: simTps,
     promptTokens,
     completionTokens,
-    thinkingTokens: routerDecision.costEstimate.thinkingTokens,
-    costUsd: estimatedRunCostUsd,
-    frontierBaselineUsd: routerDecision.costEstimate.frontierBaselineRunCostUsd,
+    thinkingTokens: activeCostEstimate.thinkingTokens,
+    costUsd: hasByokKey ? 0 : estimatedRunCostUsd,
+    frontierBaselineUsd: activeCostEstimate.frontierBaselineRunCostUsd,
     savedUsd: Math.max(
       0,
-      routerDecision.costEstimate.frontierBaselineRunCostUsd - estimatedRunCostUsd
+      activeCostEstimate.frontierBaselineRunCostUsd - (hasByokKey ? 0 : estimatedRunCostUsd)
     ),
     statusCode: 200,
   });
 
-  if (user) {
+  if (user && !hasByokKey) {
     await recordUsageLedgerEntry({
       userId: user.id,
       workspaceId: body.workspaceId || 'default',
@@ -623,7 +866,7 @@ export async function POST(req: NextRequest) {
       routingMode,
       promptTokens,
       completionTokens,
-      thinkingTokens: routerDecision.costEstimate.thinkingTokens,
+      thinkingTokens: activeCostEstimate.thinkingTokens,
       estimatedCostUsd: estimatedRunCostUsd,
     });
   }
@@ -676,6 +919,7 @@ export async function POST(req: NextRequest) {
       'X-Routed-Model': model,
       'X-Routing-Mode': routingMode,
       'X-Complexity-Score': String(routerDecision.complexityScore),
+      'X-Estimated-Cost-Usd': (hasByokKey ? 0 : estimatedRunCostUsd).toFixed(6),
       'X-CF-AIG-Metadata': cfMetadataHeader,
     },
   });

@@ -64,7 +64,7 @@ function CodeBlockWithCopy({ children }: { children: React.ReactNode }) {
             setCopied(true);
             setTimeout(() => setCopied(false), 1600);
           }}
-          className="inline-flex items-center gap-1 text-slate-300 hover:text-white"
+          className="min-h-[44px] min-w-[44px] sm:min-h-[24px] sm:min-w-0 inline-flex items-center justify-center gap-1 text-slate-300 hover:text-white px-2"
         >
           {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
           <span>{copied ? 'Copied' : 'Copy'}</span>
@@ -612,7 +612,7 @@ export default function ProChatResearch({
                     }))
                   }
                   aria-pressed={routingMode === m}
-                  className={`px-2.5 py-1.5 min-h-[36px] sm:min-h-0 text-xs font-medium rounded capitalize transition-colors whitespace-nowrap ${
+                  className={`min-h-[44px] sm:min-h-[30px] px-2.5 py-1.5 text-xs font-medium rounded capitalize transition-colors whitespace-nowrap ${
                     routingMode === m
                       ? 'bg-indigo-600 text-white shadow-xs'
                       : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
@@ -632,7 +632,7 @@ export default function ProChatResearch({
                 }))
               }
               aria-pressed={autoCascade}
-              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`min-h-[44px] sm:min-h-[32px] inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                 autoCascade
                   ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
                   : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
@@ -654,7 +654,7 @@ export default function ProChatResearch({
                   autoCascadeRouting: false,
                 }))
               }
-              className="w-full sm:w-auto min-w-0 max-w-full rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs font-medium text-slate-900 dark:text-slate-100"
+              className="w-full sm:w-auto min-w-0 max-w-full min-h-[44px] sm:min-h-[32px] rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs font-medium text-slate-900 dark:text-slate-100"
             >
               {OPENROUTER_MODELS.map((m) => (
                 <option key={m.id} value={m.id} disabled={freeTierOnly && !m.isFree}>
@@ -671,7 +671,7 @@ export default function ProChatResearch({
               }
               placeholder="Or custom model ID..."
               aria-label="Custom OpenRouter model ID"
-              className="w-full sm:w-44 min-w-0 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs font-mono placeholder:text-slate-400"
+              className="w-full sm:w-44 min-w-0 min-h-[44px] sm:min-h-[32px] rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs font-mono placeholder:text-slate-400"
             />
           </div>
 
@@ -685,7 +685,7 @@ export default function ProChatResearch({
                 if (next) handleObserveDryRun();
               }}
               aria-pressed={observeOnly}
-              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`min-h-[44px] sm:min-h-[32px] inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                 observeOnly
                   ? 'border-amber-500 bg-amber-500/15 text-amber-700 dark:text-amber-300'
                   : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -699,7 +699,7 @@ export default function ProChatResearch({
               type="button"
               onClick={() => setShowEstimator((v) => !v)}
               aria-pressed={showEstimator}
-              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`min-h-[44px] sm:min-h-[32px] inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                 showEstimator
                   ? 'border-emerald-500/60 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
                   : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
@@ -713,7 +713,7 @@ export default function ProChatResearch({
               type="button"
               onClick={() => setDeepResearch((v) => !v)}
               aria-pressed={deepResearch}
-              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`min-h-[44px] sm:min-h-[32px] inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                 deepResearch
                   ? 'border-indigo-500 bg-indigo-600 text-white'
                   : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -726,7 +726,7 @@ export default function ProChatResearch({
             <button
               type="button"
               onClick={() => setShowSystemEditor((v) => !v)}
-              className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+              className="min-h-[44px] sm:min-h-[32px] inline-flex items-center gap-1.5 rounded-md border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
             >
               <Layers className="w-3.5 h-3.5" />
               <span>Pinned System</span>
@@ -872,7 +872,7 @@ export default function ProChatResearch({
               onClick={() =>
                 onUpdateWorkspace((ws) => ({ ...ws, activeBranchId: branch.id }))
               }
-              className={`px-2.5 py-1 rounded text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+              className={`min-h-[44px] sm:min-h-[28px] px-2.5 py-1 rounded text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
                 branch.id === activeBranch.id
                   ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
                   : 'border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -884,7 +884,7 @@ export default function ProChatResearch({
           <button
             type="button"
             onClick={handleCreateEmptyBranch}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded text-xs text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 whitespace-nowrap shrink-0"
+            className="min-h-[44px] sm:min-h-[28px] inline-flex items-center gap-1 px-2 py-1 rounded text-xs text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 whitespace-nowrap shrink-0"
           >
             <Plus className="w-3 h-3" />
             <span>New Branch</span>
@@ -1045,7 +1045,7 @@ export default function ProChatResearch({
                 <button
                   type="button"
                   onClick={() => handleForkFromMessage(idx)}
-                  className="inline-flex items-center gap-1 text-xs text-slate-500 hover:text-indigo-600 dark:hover:text-indigo-400 shrink-0"
+                  className="min-h-[44px] sm:min-h-[24px] px-2 inline-flex items-center gap-1 text-xs text-slate-500 hover:text-indigo-600 dark:hover:text-indigo-400 shrink-0"
                 >
                   <GitBranch className="w-3 h-3" />
                   <span>Fork from here</span>
@@ -1076,7 +1076,7 @@ export default function ProChatResearch({
                         return <CodeBlockWithCopy>{children}</CodeBlockWithCopy>;
                       }
                       return (
-                        <code className="rounded bg-slate-100 dark:bg-slate-800 px-1 py-0.5 font-mono text-xs break-all">
+                        <code className="rounded bg-slate-100 dark:bg-slate-800 px-1 py-0.5 font-mono text-xs break-words">
                           {children}
                         </code>
                       );

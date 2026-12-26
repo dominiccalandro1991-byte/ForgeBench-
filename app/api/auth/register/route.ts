@@ -35,7 +35,7 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const email = parsed.data.email.toLowerCase();
+  const email = parsed.data.email.trim().toLowerCase().normalize('NFC');
   const existing = await findUserByEmail(email);
   if (existing) {
     return NextResponse.json(

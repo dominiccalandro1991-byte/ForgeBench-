@@ -15,6 +15,7 @@ import {
 } from './types';
 
 export const COMPLEXITY_ESCALATION_THRESHOLD = 0.35;
+export const OPENROUTER_CREDIT_FEE_MULTIPLIER = 1.055;
 
 /**
  * Classifies the dominant task intent so QualityPrior(m, taskType) reflects task fit.
@@ -173,10 +174,13 @@ export function estimateThinkingAndCost(params: {
   }
 
   const thinkingRate = params.model.thinkingCostPer1MUsd ?? params.model.outputCostPer1MUsd;
-  const runCostUsd =
+  const rawRunCostUsd =
     (inputTokens / 1_000_000) * params.model.inputCostPer1MUsd +
     (outputTokens / 1_000_000) * params.model.outputCostPer1MUsd +
     (thinkingTokens / 1_000_000) * thinkingRate;
+  const feeMultiplier =
+    params.model.engine === 'openrouter' ? OPENROUTER_CREDIT_FEE_MULTIPLIER : 1.0;
+  const runCostUsd = rawRunCostUsd * feeMultiplier;
 
   // Frontier baseline assumes frontier thinking + output pricing
   const frontierThinkingTokens = Math.max(thinkingTokens, Math.round(240 + safeComplexity * 900));
@@ -219,6 +223,35 @@ export function estimateThinkingAndCost(params: {
     savingsPer1kRunsUsd,
     savingsPercent,
   };
+}
+
+/**
+ * Computes actual billed USD cost from post-stream provider usage counts,
+ * including the 1.055x OpenRouter credit purchase fee multiplier.
+ */
+export function calculateActualRunCostUsd(params: {
+  model: OpenRouterModel;
+  promptTokens: number;
+  completionTokens: number;
+  thinkingTokens?: number;
+}): number {
+  const inputTokens = Number.isFinite(params.promptTokens) ? Math.max(0, params.promptTokens) : 0;
+  const outputTokens = Number.isFinite(params.completionTokens)
+    ? Math.max(0, params.completionTokens)
+    : 0;
+  const thinkingTokens =
+    typeof params.thinkingTokens === 'number' && Number.isFinite(params.thinkingTokens)
+      ? Math.max(0, params.thinkingTokens)
+      : 0;
+  const thinkingRate = params.model.thinkingCostPer1MUsd ?? params.model.outputCostPer1MUsd;
+  const rawCost =
+    (inputTokens / 1_000_000) * params.model.inputCostPer1MUsd +
+    (outputTokens / 1_000_000) * params.model.outputCostPer1MUsd +
+    (thinkingTokens / 1_000_000) * thinkingRate;
+  const multiplier =
+    params.model.engine === 'openrouter' ? OPENROUTER_CREDIT_FEE_MULTIPLIER : 1.0;
+  const finalCost = rawCost * multiplier;
+  return Number.isFinite(finalCost) ? Math.round(Math.max(0, finalCost) * 1_000_000) / 1_000_000 : 0;
 }
 
 /**
@@ -370,7 +403,7 @@ export function buildCfAigMetadata(params: {
   costCapUsd: number;
   environment?: string;
 }): { metadata: CfAigMetadata; headerValue: string } {
-  const safeCap = Number.isFinite(params.costCapUsd) ? Math.max(0, params.costCapUsd) : 0.25;
+  const safeCap = Number.isFinite(params.costCapUsd) ? Math.max(0, params.costCapUsd) : 0.10;
   const metadata: CfAigMetadata = {
     tenantId: String(params.tenantId || 'public-sandbox').slice(0, 64),
     userId: String(params.userId || 'anonymous').slice(0, 64),

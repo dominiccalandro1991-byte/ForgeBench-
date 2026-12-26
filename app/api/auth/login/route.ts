@@ -34,7 +34,7 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const record = await findUserByEmail(parsed.data.email.toLowerCase());
+  const record = await findUserByEmail(parsed.data.email.trim().toLowerCase().normalize('NFC'));
   if (!record || !verifyPassword(parsed.data.password, record.passwordHash)) {
     return NextResponse.json({ error: 'Invalid email or password.' }, { status: 401 });
   }

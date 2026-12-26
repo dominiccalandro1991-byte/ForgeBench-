@@ -14,6 +14,20 @@ const checkoutSchema = z.object({
   provider: z.enum(['stripe', 'paddle', 'polar']).default('stripe'),
 });
 
+async function fetchStripeWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 10_000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function POST(req: NextRequest) {
   if (!verifySameOriginRequest(req)) {
     return NextResponse.json({ error: 'Cross-origin request rejected.' }, { status: 403 });
@@ -71,7 +85,7 @@ export async function POST(req: NextRequest) {
     });
 
     try {
-      const stripeRes = await fetch('https://api.stripe.com/v1/checkout/sessions', {
+      const stripeRes = await fetchStripeWithTimeout('https://api.stripe.com/v1/checkout/sessions', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${stripeKey}`,
@@ -112,23 +126,153 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  // Zero-card sandbox upgrade path when STRIPE_SECRET_KEY is not configured or testing Paddle/Polar webhooks
-  const updated = await updateUserTierAndQuota({
-    userId: user.id,
-    tier: targetTier,
-  });
+  const allowDevMockBilling =
+    process.env.ALLOW_DEV_MOCK_BILLING === 'true' && process.env.NODE_ENV !== 'production';
 
-  const providerLabel =
-    provider === 'stripe'
-      ? 'Stripe Sandbox Test (STRIPE_SECRET_KEY unset)'
-      : provider === 'paddle'
-      ? 'Paddle Webhook-Ready Sandbox'
-      : 'Polar Webhook-Ready Sandbox';
+  if (targetTier === 'Free') {
+    const canceledSubscriptionIds: string[] = [];
 
-  return NextResponse.json({
-    mode: `${provider}-sandbox-test`,
-    provider,
-    message: `Plan updated to ${targetTier} (${TIER_QUOTAS[targetTier].toLocaleString()} tokens/month) via ${providerLabel}.`,
-    user: toPublicAccount(updated || user),
-  });
+    if (user.role !== 'Free' && user.stripeCustomerId) {
+      if (!stripeKey) {
+        if (!allowDevMockBilling) {
+          return NextResponse.json(
+            {
+              error: 'STRIPE_UNCONFIGURED',
+              message:
+                'Cannot downgrade paid Stripe subscriber while STRIPE_SECRET_KEY is unset. Configure STRIPE_SECRET_KEY to cancel the recurring subscription first.',
+            },
+            { status: 503 }
+          );
+        }
+      } else {
+        try {
+          const listRes = await fetchStripeWithTimeout(
+            `https://api.stripe.com/v1/subscriptions?customer=${encodeURIComponent(user.stripeCustomerId)}&status=all&limit=10`,
+            {
+              method: 'GET',
+              headers: { Authorization: `Bearer ${stripeKey}` },
+            }
+          );
+
+          if (!listRes.ok) {
+            return NextResponse.json(
+              {
+                error: 'STRIPE_CANCEL_FAILED',
+                message: `Failed to list Stripe subscriptions (HTTP ${listRes.status}). Account tier was not downgraded.`,
+              },
+              { status: 502 }
+            );
+          }
+
+          const listPayload = (await listRes.json()) as {
+            data?: Array<{ id: string; status?: string }>;
+          };
+          const activeSubs = (listPayload.data || []).filter(
+            (sub) =>
+              typeof sub.id === 'string' &&
+              sub.id.length > 0 &&
+              (sub.status === 'active' || sub.status === 'trialing' || sub.status === 'past_due')
+          );
+
+          for (const sub of activeSubs) {
+            const cancelRes = await fetchStripeWithTimeout(
+              `https://api.stripe.com/v1/subscriptions/${encodeURIComponent(sub.id)}`,
+              {
+                method: 'DELETE',
+                headers: { Authorization: `Bearer ${stripeKey}` },
+              }
+            );
+            if (!cancelRes.ok) {
+              return NextResponse.json(
+                {
+                  error: 'STRIPE_CANCEL_FAILED',
+                  message: `Failed to cancel Stripe subscription ${sub.id} (HTTP ${cancelRes.status}). Account tier was not downgraded.`,
+                },
+                { status: 502 }
+              );
+            }
+            canceledSubscriptionIds.push(sub.id);
+          }
+        } catch (err) {
+          return NextResponse.json(
+            {
+              error: 'STRIPE_CANCEL_FAILED',
+              message:
+                err instanceof Error
+                  ? `Stripe subscription cancellation failed: ${err.message}. Account tier was not downgraded.`
+                  : 'Stripe subscription cancellation failed. Account tier was not downgraded.',
+            },
+            { status: 502 }
+          );
+        }
+      }
+    }
+
+    const updated = await updateUserTierAndQuota({
+      userId: user.id,
+      tier: 'Free',
+      subscriptionStatus: 'canceled',
+    });
+    return NextResponse.json({
+      mode: 'downgrade-free',
+      provider,
+      canceledSubscriptionIds,
+      message: `Plan updated to Free (${TIER_QUOTAS.Free.toLocaleString()} tokens/month).`,
+      user: toPublicAccount(updated || user),
+    });
+  }
+
+  if (provider !== 'stripe') {
+    if (!allowDevMockBilling) {
+      return NextResponse.json(
+        {
+          error: 'PROVIDER_UNSUPPORTED',
+          message: `Direct checkout via ${provider} is not supported. Use Stripe Checkout or wait for verified ${provider} webhook fulfillment.`,
+        },
+        { status: 400 }
+      );
+    }
+
+    const updated = await updateUserTierAndQuota({
+      userId: user.id,
+      tier: targetTier,
+    });
+    return NextResponse.json({
+      mode: `${provider}-dev-mock`,
+      provider,
+      message: `Plan updated to ${targetTier} (${TIER_QUOTAS[targetTier].toLocaleString()} tokens/month) via ALLOW_DEV_MOCK_BILLING.`,
+      user: toPublicAccount(updated || user),
+    });
+  }
+
+  if (!stripeKey) {
+    if (!allowDevMockBilling) {
+      return NextResponse.json(
+        {
+          error: 'STRIPE_UNCONFIGURED',
+          message: 'Stripe Checkout is not configured on this server (STRIPE_SECRET_KEY is unset).',
+        },
+        { status: 503 }
+      );
+    }
+
+    const updated = await updateUserTierAndQuota({
+      userId: user.id,
+      tier: targetTier,
+    });
+    return NextResponse.json({
+      mode: 'stripe-dev-mock',
+      provider: 'stripe',
+      message: `Plan updated to ${targetTier} (${TIER_QUOTAS[targetTier].toLocaleString()} tokens/month) via ALLOW_DEV_MOCK_BILLING.`,
+      user: toPublicAccount(updated || user),
+    });
+  }
+
+  return NextResponse.json(
+    {
+      error: 'STRIPE_UNCONFIGURED',
+      message: 'Unable to initiate Stripe Checkout session.',
+    },
+    { status: 503 }
+  );
 }

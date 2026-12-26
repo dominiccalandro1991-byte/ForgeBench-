@@ -1,5 +1,7 @@
+import crypto from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { NextRequest } from 'next/server';
 import {
   calculateContextBudget,
   getRuleReply,
@@ -18,22 +20,36 @@ import {
 } from './rag';
 import {
   buildCfAigMetadata,
+  calculateActualRunCostUsd,
   computeComplexityScore,
   estimateThinkingAndCost,
+  OPENROUTER_CREDIT_FEE_MULTIPLIER,
   routeModel,
 } from './router';
+import { getModelById } from './models';
 import { evaluateAgentResponse, validateAgentConfig, validateSandboxFiles } from './agent-schema';
 import { compileSandboxedSrcDoc } from './sandbox';
 import {
   claimWebhookEventId,
   createUser,
+  findUserByEmail,
+  findUserById,
   getTelemetrySummary,
+  releaseWebhookEventId,
   reserveSpendAndQuotaAtomic,
   saveSandboxPreview,
   getSandboxPreview,
+  updateUserTierAndQuota,
 } from './db';
 import { hashPassword, signSessionToken, verifyPassword, verifySessionToken } from './server-auth';
-import { POSTGRES_SCHEMA_SQL } from './db-schema';
+import { POSTGRES_SCHEMA_SQL, TIER_QUOTAS, TIER_SPEND_CAPS_USD } from './db-schema';
+import { POST as checkoutPost } from '../app/api/billing/checkout/route';
+import { POST as webhookPost } from '../app/api/billing/webhook/route';
+import { POST as chatPost } from '../app/api/chat/route';
+import { POST as generateAppPost } from '../app/api/generate-app/route';
+import { GET as sessionGet } from '../app/api/auth/session/route';
+import { GET as telemetryGet } from '../app/api/telemetry/route';
+import { POST as registerPost } from '../app/api/auth/register/route';
 
 test('sliceIntoTokens splits words into 3-4 char subword chunks deterministically', () => {
   const chunks = sliceIntoTokens('Hello tokenization!');
@@ -406,7 +422,7 @@ test('claimWebhookEventId deduplicates replays, reserveSpendAndQuotaAtomic block
   const okReserve = await reserveSpendAndQuotaAtomic({
     userId: user.id,
     estimatedTokens: 1000,
-    estimatedCostUsd: 0.1,
+    estimatedCostUsd: 0.05,
   });
   assert.equal(okReserve.allowed, true);
 
@@ -458,4 +474,753 @@ test('verifyGroundingConfidence flags unsupported claims and scores supported RR
   assert.equal(mixedGate.unverifiedClaims.length, 1);
   assert.ok(mixedGate.confidenceScore < 1);
   assert.ok(mixedGate.annotatedText.includes('[Unverified — not in attached sources]'));
+});
+
+function signStripeTestHeader(rawBody: string, secret: string, tsSeconds?: number): string {
+  const ts = tsSeconds ?? Math.floor(Date.now() / 1000);
+  const sig = crypto.createHmac('sha256', secret).update(`${ts}.${rawBody}`).digest('hex');
+  return `t=${ts},v1=${sig}`;
+}
+
+test('margin caps, gemini-4-hydrogen tier gating, and 1.055 OpenRouter fee multiplier are enforced', () => {
+  assert.equal(TIER_SPEND_CAPS_USD.Free, 0.10);
+  assert.equal(TIER_SPEND_CAPS_USD.Pro, 6.0);
+  assert.equal(TIER_SPEND_CAPS_USD.Builder, 22.0);
+  assert.equal(TIER_QUOTAS.Free, 100_000);
+
+  const hydrogen = getModelById('gemini-4-hydrogen');
+  const flashLite = getModelById('gemini-3.1-flash-lite');
+  const sonnet = getModelById('anthropic/claude-3.7-sonnet');
+  assert.ok(hydrogen && flashLite && sonnet);
+  assert.equal(hydrogen.isFree, false);
+  assert.equal(flashLite.isFree, true);
+
+  const sonnetEst = estimateThinkingAndCost({
+    model: sonnet,
+    prompt: 'Design a resilient payment ledger.',
+    complexityScore: 0.5,
+    routingMode: 'balanced',
+    estimatedOutputTokens: 1000,
+  });
+  const baseRawCost =
+    (sonnetEst.inputTokens / 1_000_000) * sonnet.inputCostPer1MUsd +
+    (sonnetEst.outputTokens / 1_000_000) * sonnet.outputCostPer1MUsd +
+    (sonnetEst.thinkingTokens / 1_000_000) * (sonnet.thinkingCostPer1MUsd ?? sonnet.outputCostPer1MUsd);
+  const expectedWithFee = Math.round(baseRawCost * OPENROUTER_CREDIT_FEE_MULTIPLIER * 1_000_000) / 1_000_000;
+  assert.equal(OPENROUTER_CREDIT_FEE_MULTIPLIER, 1.055);
+  assert.equal(sonnetEst.runCostUsd, expectedWithFee);
+});
+
+test('Stripe webhooks enforce 256 KB cap, downgrade on customer.subscription.deleted, mark past_due on invoice.payment_failed, and rollback failed event_ids', async () => {
+  const prevSecret = process.env.STRIPE_WEBHOOK_SECRET;
+  const testSecret = 'whsec_unit_test_secret_12345';
+  process.env.STRIPE_WEBHOOK_SECRET = testSecret;
+
+  try {
+    // 1. Oversized payload (> 256 KB) rejected 413 before HMAC check
+    const bigBody = JSON.stringify({ pad: 'x'.repeat(270 * 1024) });
+    const bigReq = new NextRequest('http://localhost:3000/api/billing/webhook', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'content-length': String(bigBody.length),
+      },
+      body: bigBody,
+    });
+    const bigRes = await webhookPost(bigReq);
+    assert.equal(bigRes.status, 413);
+
+    // 2. Provision user and upgrade via checkout.session.completed
+    const user = await createUser({
+      email: `stripe-lifecycle-${Date.now()}@forgebench.local`,
+      name: 'Stripe Lifecycle User',
+      passwordHash: hashPassword('test-pass-123'),
+    });
+    const customerId = `cus_test_${Date.now()}`;
+
+    const checkoutBody = JSON.stringify({
+      id: `evt_checkout_${Date.now()}`,
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          customer: customerId,
+          client_reference_id: user.id,
+          metadata: { userId: user.id, targetTier: 'Pro' },
+        },
+      },
+    });
+    const checkoutRes = await webhookPost(
+      new NextRequest('http://localhost:3000/api/billing/webhook', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'stripe-signature': signStripeTestHeader(checkoutBody, testSecret),
+        },
+        body: checkoutBody,
+      })
+    );
+    assert.equal(checkoutRes.status, 200);
+    const afterUpgrade = await findUserById(user.id);
+    assert.equal(afterUpgrade?.role, 'Pro');
+    assert.equal(afterUpgrade?.subscriptionStatus, 'active');
+    assert.equal(afterUpgrade?.spendCapUsd, 6.0);
+
+    // 3. invoice.payment_failed marks past_due and NEVER re-upgrades from stale metadata
+    const failedBody = JSON.stringify({
+      id: `evt_inv_fail_${Date.now()}`,
+      type: 'invoice.payment_failed',
+      data: {
+        object: {
+          customer: customerId,
+          metadata: { userId: user.id, targetTier: 'Builder' },
+        },
+      },
+    });
+    const failedRes = await webhookPost(
+      new NextRequest('http://localhost:3000/api/billing/webhook', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'stripe-signature': signStripeTestHeader(failedBody, testSecret),
+        },
+        body: failedBody,
+      })
+    );
+    assert.equal(failedRes.status, 200);
+    const afterFail = await findUserById(user.id);
+    assert.equal(afterFail?.role, 'Pro');
+    assert.equal(afterFail?.subscriptionStatus, 'past_due');
+
+    // 4. customer.subscription.deleted resolves by customerId and downgrades to Free + canceled
+    const deletedBody = JSON.stringify({
+      id: `evt_sub_del_${Date.now()}`,
+      type: 'customer.subscription.deleted',
+      data: {
+        object: {
+          customer: customerId,
+          status: 'canceled',
+        },
+      },
+    });
+    const deletedRes = await webhookPost(
+      new NextRequest('http://localhost:3000/api/billing/webhook', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'stripe-signature': signStripeTestHeader(deletedBody, testSecret),
+        },
+        body: deletedBody,
+      })
+    );
+    assert.equal(deletedRes.status, 200);
+    const afterDelete = await findUserById(user.id);
+    assert.equal(afterDelete?.role, 'Free');
+    assert.equal(afterDelete?.subscriptionStatus, 'canceled');
+    assert.equal(afterDelete?.spendCapUsd, 0.10);
+
+    // 5. releaseWebhookEventId frees claimed idempotency key for retries
+    const retryEventId = `evt_rollback_${Date.now()}`;
+    assert.equal(
+      await claimWebhookEventId({
+        provider: 'stripe',
+        eventId: retryEventId,
+        eventType: 'checkout.session.completed',
+        rawBody: '{}',
+      }),
+      true
+    );
+    await releaseWebhookEventId(retryEventId);
+    assert.equal(
+      await claimWebhookEventId({
+        provider: 'stripe',
+        eventId: retryEventId,
+        eventType: 'checkout.session.completed',
+        rawBody: '{}',
+      }),
+      true
+    );
+  } finally {
+    if (prevSecret === undefined) {
+      delete process.env.STRIPE_WEBHOOK_SECRET;
+    } else {
+      process.env.STRIPE_WEBHOOK_SECRET = prevSecret;
+    }
+  }
+});
+
+test('POST /api/chat reserves activeModelMeta cost on manual override and skips server spend cap for BYOK', async () => {
+  const user = await createUser({
+    email: `override-test-${Date.now()}@forgebench.local`,
+    name: 'Override Tester',
+    passwordHash: hashPassword('test-pass-123'),
+  });
+  const upgraded = await updateUserTierAndQuota({ userId: user.id, tier: 'Pro' });
+  assert.ok(upgraded);
+  const token = signSessionToken(upgraded);
+
+  const sonnet = getModelById('anthropic/claude-3.7-sonnet');
+  assert.ok(sonnet);
+
+  const prompt = 'Hi';
+  const req = new NextRequest('http://localhost:3000/api/chat', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      model: 'anthropic/claude-3.7-sonnet',
+      autoRoute: false,
+      routingMode: 'cost',
+      max_tokens: 1000,
+      messages: [{ role: 'user', content: prompt }],
+    }),
+  });
+  const res = await chatPost(req);
+  assert.equal(res.status, 200);
+  const headerCost = Number(res.headers.get('X-Estimated-Cost-Usd'));
+  const afterChat = await findUserById(user.id);
+  assert.ok(afterChat);
+  assert.ok(headerCost > 0.01, `Expected Claude 3.7 Sonnet cost > $0.01, got ${headerCost}`);
+  assert.ok(
+    Math.abs(afterChat.spendUsedUsd - headerCost) < 1e-5,
+    `Expected spendUsedUsd (${afterChat.spendUsedUsd}) to match activeModelMeta cost (${headerCost})`
+  );
+
+  // Confirm capped user gets 402 on paid server call, but NOT blocked when supplying BYOK header
+  const cappedUser = await createUser({
+    email: `capped-byok-${Date.now()}@forgebench.local`,
+    name: 'Capped BYOK User',
+    passwordHash: hashPassword('test-pass-123'),
+  });
+  await updateUserTierAndQuota({ userId: cappedUser.id, tier: 'Free' });
+  await reserveSpendAndQuotaAtomic({
+    userId: cappedUser.id,
+    estimatedTokens: 10,
+    estimatedCostUsd: 0.10,
+  });
+  const cappedRecord = await findUserById(cappedUser.id);
+  assert.ok(cappedRecord);
+  const cappedToken = signSessionToken(cappedRecord);
+
+  const blockedRes = await chatPost(
+    new NextRequest('http://localhost:3000/api/chat', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${cappedToken}`,
+      },
+      body: JSON.stringify({
+        model: 'gemini-3.1-flash-lite',
+        autoRoute: false,
+        messages: [{ role: 'user', content: 'Test cap' }],
+      }),
+    })
+  );
+  assert.equal(blockedRes.status, 402);
+  const blockedJson = (await blockedRes.json()) as { error?: string; message?: string };
+  assert.equal(blockedJson.error, 'SPEND_CAP_EXCEEDED');
+  assert.ok(blockedJson.message?.includes(':free') && blockedJson.message?.includes('BYOK'));
+
+  // With caller BYOK key, prioritize BYOK ahead of server OPENROUTER_API_KEY and skip server cap
+  const prevServerOrKey = process.env.OPENROUTER_API_KEY;
+  process.env.OPENROUTER_API_KEY = 'sk-or-server-should-not-be-used';
+  const prevFetch = globalThis.fetch;
+  let capturedAuthHeader = '';
+  globalThis.fetch = async (_input, init) => {
+    const hdrs = new Headers(init?.headers);
+    capturedAuthHeader = hdrs.get('authorization') || '';
+    return new Response('data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n', {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    });
+  };
+  try {
+    const byokRes = await chatPost(
+      new NextRequest('http://localhost:3000/api/chat', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${cappedToken}`,
+          'x-byok-openrouter-key': 'sk-or-caller-byok-key',
+        },
+        body: JSON.stringify({
+          model: 'meta-llama/llama-3.3-70b-instruct:free',
+          autoRoute: false,
+          messages: [{ role: 'user', content: 'Test BYOK precedence' }],
+        }),
+      })
+    );
+    assert.equal(byokRes.status, 200);
+    assert.equal(byokRes.headers.get('X-Gateway-Mode'), 'byok-session');
+    assert.equal(capturedAuthHeader, 'Bearer sk-or-caller-byok-key');
+    const afterByok = await findUserById(cappedUser.id);
+    assert.equal(afterByok?.spendUsedUsd, 0.10);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevServerOrKey === undefined) {
+      delete process.env.OPENROUTER_API_KEY;
+    } else {
+      process.env.OPENROUTER_API_KEY = prevServerOrKey;
+    }
+  }
+});
+
+test('unauthenticated POST /api/generate-app fails closed with 401 AUTH_REQUIRED', async () => {
+  const req = new NextRequest('http://localhost:3000/api/generate-app', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ prompt: 'Build a markdown scratchpad app' }),
+  });
+  const res = await generateAppPost(req);
+  assert.equal(res.status, 401);
+  const json = (await res.json()) as { error?: string };
+  assert.equal(json.error, 'AUTH_REQUIRED');
+});
+
+test('Stripe downgrade-to-Free cancels active Stripe subscription before DB downgrade and aborts on failure', async () => {
+  const prevStripeKey = process.env.STRIPE_SECRET_KEY;
+  const prevFetch = globalThis.fetch;
+
+  try {
+    const user = await createUser({
+      email: `downgrade-cancel-${Date.now()}@forgebench.local`,
+      name: 'Downgrade User',
+      passwordHash: hashPassword('test-pass-123'),
+    });
+    const custId = `cus_downgrade_${Date.now()}`;
+    const proUser = await updateUserTierAndQuota({
+      userId: user.id,
+      tier: 'Pro',
+      stripeCustomerId: custId,
+      subscriptionStatus: 'active',
+    });
+    assert.ok(proUser);
+    const token = signSessionToken(proUser);
+
+    // 1. Key unset -> fail closed 503, keep Pro tier
+    delete process.env.STRIPE_SECRET_KEY;
+    const unconfRes = await checkoutPost(
+      new NextRequest('http://localhost:3000/api/billing/checkout', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({ targetTier: 'Free', provider: 'stripe' }),
+      })
+    );
+    assert.equal(unconfRes.status, 503);
+    assert.equal((await findUserById(user.id))?.role, 'Pro');
+
+    // 2. Stripe cancel fails (500) -> return 502 and DO NOT downgrade DB tier
+    process.env.STRIPE_SECRET_KEY = 'sk_test_mock_key_unit';
+    const callOrder: string[] = [];
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method || 'GET').toUpperCase();
+      callOrder.push(`${method} ${url}`);
+      if (method === 'GET' && url.includes('/v1/subscriptions?customer=')) {
+        return new Response(
+          JSON.stringify({ data: [{ id: 'sub_active_1', status: 'active' }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (method === 'DELETE' && url.includes('/v1/subscriptions/sub_active_1')) {
+        return new Response(JSON.stringify({ error: 'temporary_failure' }), { status: 500 });
+      }
+      return new Response('{}', { status: 404 });
+    };
+    const failRes = await checkoutPost(
+      new NextRequest('http://localhost:3000/api/billing/checkout', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({ targetTier: 'Free', provider: 'stripe' }),
+      })
+    );
+    assert.equal(failRes.status, 502);
+    assert.equal((await findUserById(user.id))?.role, 'Pro');
+
+    // 3. Stripe cancel succeeds -> DB downgraded to Free with canceledSubscriptionIds
+    callOrder.length = 0;
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method || 'GET').toUpperCase();
+      callOrder.push(`${method} ${url}`);
+      if (method === 'GET' && url.includes('/v1/subscriptions?customer=')) {
+        return new Response(
+          JSON.stringify({ data: [{ id: 'sub_active_1', status: 'active' }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (method === 'DELETE' && url.includes('/v1/subscriptions/sub_active_1')) {
+        return new Response(JSON.stringify({ id: 'sub_active_1', status: 'canceled' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 404 });
+    };
+    const okRes = await checkoutPost(
+      new NextRequest('http://localhost:3000/api/billing/checkout', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({ targetTier: 'Free', provider: 'stripe' }),
+      })
+    );
+    assert.equal(okRes.status, 200);
+    const okJson = (await okRes.json()) as { canceledSubscriptionIds?: string[] };
+    assert.deepEqual(okJson.canceledSubscriptionIds, ['sub_active_1']);
+    assert.ok(callOrder.some((c) => c.startsWith('DELETE ') && c.includes('sub_active_1')));
+    const downgraded = await findUserById(user.id);
+    assert.equal(downgraded?.role, 'Free');
+    assert.equal(downgraded?.subscriptionStatus, 'canceled');
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevStripeKey === undefined) delete process.env.STRIPE_SECRET_KEY;
+    else process.env.STRIPE_SECRET_KEY = prevStripeKey;
+  }
+});
+
+test('Stripe, Paddle, and Polar webhooks reject 301s replayed timestamps and Polar accepts fresh Standard Webhooks signature', async () => {
+  const prevStripe = process.env.STRIPE_WEBHOOK_SECRET;
+  const prevPaddle = process.env.PADDLE_WEBHOOK_SECRET;
+  const prevPolar = process.env.POLAR_WEBHOOK_SECRET;
+
+  const stripeSecret = 'whsec_stripe_replay_test';
+  const paddleSecret = 'pdl_ntfset_replay_test';
+  const polarSecret = 'whsec_cG9sYXJfcmVwbGF5X3NlY3JldF90ZXN0XzEyMzQ=';
+
+  process.env.STRIPE_WEBHOOK_SECRET = stripeSecret;
+  process.env.PADDLE_WEBHOOK_SECRET = paddleSecret;
+  process.env.POLAR_WEBHOOK_SECRET = polarSecret;
+
+  try {
+    const body = JSON.stringify({ id: `evt_replay_${Date.now()}`, type: 'subscription.synced' });
+    const oldTs = Math.floor(Date.now() / 1000) - 301;
+    const freshTs = Math.floor(Date.now() / 1000);
+
+    // Stripe 301s old -> 401
+    const stripeOldRes = await webhookPost(
+      new NextRequest('http://localhost:3000/api/billing/webhook', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'stripe-signature': signStripeTestHeader(body, stripeSecret, oldTs),
+        },
+        body,
+      })
+    );
+    assert.equal(stripeOldRes.status, 401);
+
+    // Paddle 301s old -> 401
+    const paddleH1 = crypto.createHmac('sha256', paddleSecret).update(`${oldTs}:${body}`).digest('hex');
+    const paddleOldRes = await webhookPost(
+      new NextRequest('http://localhost:3000/api/billing/webhook', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'paddle-signature': `ts=${oldTs};h1=${paddleH1}`,
+        },
+        body,
+      })
+    );
+    assert.equal(paddleOldRes.status, 401);
+
+    // Polar missing timestamp -> 401
+    const msgId = `msg_polar_${Date.now()}`;
+    const polarDecodedKey = Buffer.from(polarSecret.slice(6), 'base64');
+    const polarSigFresh = crypto
+      .createHmac('sha256', polarDecodedKey)
+      .update(`${msgId}.${freshTs}.${body}`)
+      .digest('base64');
+    const polarNoTsRes = await webhookPost(
+      new NextRequest('http://localhost:3000/api/billing/webhook', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'webhook-id': msgId,
+          'webhook-signature': `v1,${polarSigFresh}`,
+        },
+        body,
+      })
+    );
+    assert.equal(polarNoTsRes.status, 401);
+
+    // Polar 301s old timestamp -> 401
+    const polarSigOld = crypto
+      .createHmac('sha256', polarDecodedKey)
+      .update(`${msgId}.${oldTs}.${body}`)
+      .digest('base64');
+    const polarOldRes = await webhookPost(
+      new NextRequest('http://localhost:3000/api/billing/webhook', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'webhook-id': msgId,
+          'webhook-timestamp': String(oldTs),
+          'webhook-signature': `v1,${polarSigOld}`,
+        },
+        body,
+      })
+    );
+    assert.equal(polarOldRes.status, 401);
+
+    // Polar fresh timestamp + valid Standard Webhooks signature -> 200
+    const polarFreshBody = JSON.stringify({ id: `evt_polar_ok_${Date.now()}`, type: 'subscription.synced' });
+    const polarSigOk = crypto
+      .createHmac('sha256', polarDecodedKey)
+      .update(`${msgId}.${freshTs}.${polarFreshBody}`)
+      .digest('base64');
+    const polarOkRes = await webhookPost(
+      new NextRequest('http://localhost:3000/api/billing/webhook', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'webhook-id': msgId,
+          'webhook-timestamp': String(freshTs),
+          'webhook-signature': `v1,${polarSigOk}`,
+        },
+        body: polarFreshBody,
+      })
+    );
+    assert.equal(polarOkRes.status, 200);
+  } finally {
+    if (prevStripe === undefined) delete process.env.STRIPE_WEBHOOK_SECRET;
+    else process.env.STRIPE_WEBHOOK_SECRET = prevStripe;
+    if (prevPaddle === undefined) delete process.env.PADDLE_WEBHOOK_SECRET;
+    else process.env.PADDLE_WEBHOOK_SECRET = prevPaddle;
+    if (prevPolar === undefined) delete process.env.POLAR_WEBHOOK_SECRET;
+    else process.env.POLAR_WEBHOOK_SECRET = prevPolar;
+  }
+});
+
+test('NODE_ENV=production fails closed with DATABASE_URL_REQUIRED when DATABASE_URL is unset', async () => {
+  const prevEnv = { ...process.env };
+  const mutableEnv = process.env as Record<string, string | undefined>;
+  mutableEnv.NODE_ENV = 'production';
+  delete mutableEnv.DATABASE_URL;
+
+  try {
+    await assert.rejects(
+      async () => findUserByEmail('prod-check@forgebench.local'),
+      /DATABASE_URL_REQUIRED/
+    );
+  } finally {
+    mutableEnv.NODE_ENV = prevEnv.NODE_ENV;
+    if (prevEnv.DATABASE_URL === undefined) delete mutableEnv.DATABASE_URL;
+    else mutableEnv.DATABASE_URL = prevEnv.DATABASE_URL;
+  }
+});
+
+test('POST /api/chat reconciles actual billed SSE usage cost (under-estimate delta & 429 refund)', async () => {
+  const prevOrKey = process.env.OPENROUTER_API_KEY;
+  const prevFetch = globalThis.fetch;
+  process.env.OPENROUTER_API_KEY = 'sk-or-unit-test-reconcile';
+
+  try {
+    const user = await createUser({
+      email: `reconcile-${Date.now()}@forgebench.local`,
+      name: 'Reconcile User',
+      passwordHash: hashPassword('test-pass-123'),
+    });
+    const proUser = await updateUserTierAndQuota({ userId: user.id, tier: 'Pro' });
+    assert.ok(proUser);
+    const token = signSessionToken(proUser);
+    const sonnet = getModelById('anthropic/claude-3.7-sonnet');
+    assert.ok(sonnet);
+
+    // Mock SSE stream reporting 1000 prompt + 5000 completion tokens (much higher than max_tokens=200 reserve)
+    const sseBody =
+      'data: {"choices":[{"delta":{"content":"hello world"}}]}\n\n' +
+      'data: {"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":5000}}\n\n' +
+      'data: [DONE]\n\n';
+    globalThis.fetch = async () =>
+      new Response(sseBody, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+
+    const res = await chatPost(
+      new NextRequest('http://localhost:3000/api/chat', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          model: 'anthropic/claude-3.7-sonnet',
+          autoRoute: false,
+          max_tokens: 200,
+          messages: [{ role: 'user', content: 'Stream reconciliation test' }],
+        }),
+      })
+    );
+    assert.equal(res.status, 200);
+    // Drain the stream so TransformStream.flush() runs reconciliation
+    await res.text();
+
+    const expectedActual = calculateActualRunCostUsd({
+      model: sonnet,
+      promptTokens: 1000,
+      completionTokens: 5000,
+      thinkingTokens: 0,
+    });
+    const afterOk = await findUserById(user.id);
+    assert.ok(afterOk);
+    assert.ok(
+      Math.abs(afterOk.spendUsedUsd - expectedActual) < 1e-5,
+      `Expected reconciled spend ${expectedActual}, got ${afterOk.spendUsedUsd}`
+    );
+
+    // Now simulate upstream 429 and confirm reservation is fully refunded
+    const spendBefore429 = afterOk.spendUsedUsd;
+    globalThis.fetch = async () => new Response('rate limited', { status: 429 });
+    const rlRes = await chatPost(
+      new NextRequest('http://localhost:3000/api/chat', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          model: 'anthropic/claude-3.7-sonnet',
+          autoRoute: false,
+          max_tokens: 200,
+          messages: [{ role: 'user', content: 'Should refund on 429' }],
+        }),
+      })
+    );
+    assert.equal(rlRes.status, 429);
+    const after429 = await findUserById(user.id);
+    assert.ok(after429);
+    assert.ok(Math.abs(after429.spendUsedUsd - spendBefore429) < 1e-5);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevOrKey === undefined) delete process.env.OPENROUTER_API_KEY;
+    else process.env.OPENROUTER_API_KEY = prevOrKey;
+  }
+});
+
+test('POST /api/generate-app refunds reservation on local preset fallback', async () => {
+  const prevGemini = process.env.GEMINI_API_KEY;
+  const prevOr = process.env.OPENROUTER_API_KEY;
+  delete process.env.GEMINI_API_KEY;
+  delete process.env.OPENROUTER_API_KEY;
+
+  try {
+    const user = await createUser({
+      email: `gen-refund-${Date.now()}@forgebench.local`,
+      name: 'Gen Refund',
+      passwordHash: hashPassword('test-pass-123'),
+    });
+    const token = signSessionToken(user);
+    const res = await generateAppPost(
+      new NextRequest('http://localhost:3000/api/generate-app', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({ prompt: 'Build a markdown scratchpad app' }),
+      })
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('X-Generator-Mode'), 'preset-fallback');
+    const after = await findUserById(user.id);
+    assert.equal(after?.spendUsedUsd, 0);
+    assert.equal(after?.tokensUsedThisCycle, 0);
+  } finally {
+    if (prevGemini !== undefined) process.env.GEMINI_API_KEY = prevGemini;
+    if (prevOr !== undefined) process.env.OPENROUTER_API_KEY = prevOr;
+  }
+});
+
+test('P-CAP-01 concurrent Free cap race never exceeds $0.100001 and P-CAP-03 deduplicates 5x parallel Stripe events', async () => {
+  // P-CAP-01: 10 parallel reservations of $0.004 when $0.095 is already used -> only 1 succeeds (total <= $0.100001)
+  const capUser = await createUser({
+    email: `pcap01-${Date.now()}@forgebench.local`,
+    name: 'Cap Race User',
+    passwordHash: hashPassword('test-pass-123'),
+  });
+  await reserveSpendAndQuotaAtomic({
+    userId: capUser.id,
+    estimatedTokens: 100,
+    estimatedCostUsd: 0.095,
+  });
+  const raceResults = await Promise.all(
+    Array.from({ length: 10 }, () =>
+      reserveSpendAndQuotaAtomic({
+        userId: capUser.id,
+        estimatedTokens: 50,
+        estimatedCostUsd: 0.004,
+      })
+    )
+  );
+  const allowedCount = raceResults.filter((r) => r.allowed).length;
+  const blockedCount = raceResults.filter((r) => !r.allowed && r.reason === 'SPEND_CAP_EXCEEDED').length;
+  assert.equal(allowedCount, 1);
+  assert.equal(blockedCount, 9);
+  const afterRace = await findUserById(capUser.id);
+  assert.ok(afterRace && afterRace.spendUsedUsd <= 0.100001);
+
+  // P-CAP-03: 5x parallel duplicate Stripe event_id -> processed exactly once
+  const prevSecret = process.env.STRIPE_WEBHOOK_SECRET;
+  const testSecret = 'whsec_parallel_dedup_test';
+  process.env.STRIPE_WEBHOOK_SECRET = testSecret;
+  try {
+    const dupBody = JSON.stringify({
+      id: `evt_parallel_dup_${Date.now()}`,
+      type: 'subscription.synced',
+    });
+    const sig = signStripeTestHeader(dupBody, testSecret);
+    const responses = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        webhookPost(
+          new NextRequest('http://localhost:3000/api/billing/webhook', {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'stripe-signature': sig,
+            },
+            body: dupBody,
+          })
+        )
+      )
+    );
+    const payloads = (await Promise.all(responses.map((r) => r.json()))) as Array<{
+      deduplicated?: boolean;
+    }>;
+    assert.equal(payloads.filter((p) => p.deduplicated === false).length, 1);
+    assert.equal(payloads.filter((p) => p.deduplicated === true).length, 4);
+  } finally {
+    if (prevSecret === undefined) delete process.env.STRIPE_WEBHOOK_SECRET;
+    else process.env.STRIPE_WEBHOOK_SECRET = prevSecret;
+  }
+});
+
+test('auth/register normalizes email with trim/lowercase/NFC and session/telemetry routes send no-store, private + Vary: Cookie', async () => {
+  const mixedEmail = `  MixedCase-${Date.now()}@ForgeBench.LOCAL  `;
+  const regRes = await registerPost(
+    new NextRequest('http://localhost:3000/api/auth/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        email: mixedEmail,
+        name: 'Mixed Test',
+        password: 'strong-password-123',
+      }),
+    })
+  );
+  assert.equal(regRes.status, 200);
+  const foundMixed = await findUserByEmail(mixedEmail.trim().toLowerCase().normalize('NFC'));
+  assert.ok(foundMixed);
+  assert.equal(foundMixed.email, mixedEmail.trim().toLowerCase().normalize('NFC'));
+
+  // Direct DB NFC normalization check for combining Unicode characters
+  const nfdEmail = `E\u0301mile-${Date.now()}@ForgeBench.LOCAL`;
+  await createUser({
+    email: `  ${nfdEmail}  `,
+    name: 'Emile NFC',
+    passwordHash: hashPassword('strong-password-123'),
+  });
+  const foundNfc = await findUserByEmail(nfdEmail.normalize('NFC').toLowerCase());
+  assert.ok(foundNfc);
+  assert.equal(foundNfc.email, nfdEmail.trim().toLowerCase().normalize('NFC'));
+
+  const sessRes = await sessionGet(new NextRequest('http://localhost:3000/api/auth/session'));
+  assert.equal(sessRes.headers.get('cache-control'), 'no-store, private');
+  assert.equal(sessRes.headers.get('vary'), 'Cookie');
+
+  const telRes = await telemetryGet();
+  assert.equal(telRes.headers.get('cache-control'), 'no-store, private');
+  assert.equal(telRes.headers.get('vary'), 'Cookie');
 });

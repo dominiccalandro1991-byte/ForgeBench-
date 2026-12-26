@@ -21,18 +21,20 @@ CREATE TABLE IF NOT EXISTS users (
   password_hash TEXT NOT NULL,
   role TEXT NOT NULL DEFAULT 'Free' CHECK (role IN ('Free', 'Pro', 'Builder')),
   tokens_used_this_cycle INTEGER NOT NULL DEFAULT 0 CHECK (tokens_used_this_cycle >= 0),
-  monthly_token_quota INTEGER NOT NULL DEFAULT 150000 CHECK (monthly_token_quota > 0),
+  monthly_token_quota INTEGER NOT NULL DEFAULT 100000 CHECK (monthly_token_quota > 0),
   spend_used_usd NUMERIC(10,6) NOT NULL DEFAULT 0.000000 CHECK (spend_used_usd >= 0),
-  spend_cap_usd NUMERIC(10,4) NOT NULL DEFAULT 0.2500 CHECK (spend_cap_usd >= 0),
+  spend_cap_usd NUMERIC(10,4) NOT NULL DEFAULT 0.1000 CHECK (spend_cap_usd >= 0),
   stripe_customer_id TEXT,
-  subscription_status TEXT NOT NULL DEFAULT 'inactive' CHECK (subscription_status IN ('inactive', 'active', 'past_due')),
+  subscription_status TEXT NOT NULL DEFAULT 'inactive' CHECK (subscription_status IN ('inactive', 'active', 'past_due', 'canceled')),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 ALTER TABLE users ADD COLUMN IF NOT EXISTS tokens_used_this_cycle INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS spend_used_usd NUMERIC(10,6) NOT NULL DEFAULT 0.000000;
-ALTER TABLE users ADD COLUMN IF NOT EXISTS spend_cap_usd NUMERIC(10,4) NOT NULL DEFAULT 0.2500;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS spend_cap_usd NUMERIC(10,4) NOT NULL DEFAULT 0.1000;
+ALTER TABLE users DROP CONSTRAINT IF EXISTS users_subscription_status_check;
+ALTER TABLE users ADD CONSTRAINT users_subscription_status_check CHECK (subscription_status IN ('inactive', 'active', 'past_due', 'canceled'));
 
 CREATE TABLE IF NOT EXISTS workspaces (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -164,7 +166,7 @@ export interface StoredUserRecord {
   spendUsedUsd: number;
   spendCapUsd: number;
   stripeCustomerId?: string | null;
-  subscriptionStatus: 'inactive' | 'active' | 'past_due';
+  subscriptionStatus: 'inactive' | 'active' | 'past_due' | 'canceled';
   createdAt: string;
 }
 
@@ -182,15 +184,15 @@ export interface UsageLedgerEntry {
 }
 
 export const TIER_QUOTAS: Record<UserTier, number> = {
-  Free: 150_000,
+  Free: 100_000,
   Pro: 2_500_000,
   Builder: 10_000_000,
 };
 
 export const TIER_SPEND_CAPS_USD: Record<UserTier, number> = {
-  Free: 0.25,
-  Pro: 12.0,
-  Builder: 45.0,
+  Free: 0.10,
+  Pro: 6.0,
+  Builder: 22.0,
 };
 
 export const TIER_PRICE_CENTS: Record<Exclude<UserTier, 'Free'>, number> = {
